@@ -8,6 +8,10 @@ Date: 2026-11-28 · Proposed; production acceptance gated on real evidence.
 
 HPA-319 is the only non-Done Crux issue; every child is marked Done, but operational evidence is incomplete. Coordinate the remaining evidence in this one draft PR, using existing commands and validators. Recover before compute, select one viable reference/timing anchor before any new scoring, and publish independently validated comparisons even if the full epic is blocked. Do not reinterpret a merged plan or fixture test as a production result.
 
+## Approved metrics-only publication
+
+The December 2, 2026 scope decision approves the verified September full-mix comparison for PR #39. Acceptance covers a positive OaF and MuScriptor intersection with identical inputs, complete eligible and quarantined row accounting, explicit inference and publication failures, reproducible typed metrics, and the original fixed 30-song slate. The slate uses the successful matched predictions from both models. The reference listening review, reviewed full-mix comparison, and separation and IDM pilots are follow-up work. The original full acceptance criteria below apply to that later work. [Findings](../../benchmark/2026-08-24-drum-transcription-findings.md)
+
 ## Anchor decision before new scoring
 
 [HPA-856 results](../../../experiments/oaf_tf215/RESULTS.md#five-song-continuation) already document an unsuccessful local/expanded Drive search for October's `oaf-2d67684ad190163e` run bundle. The prepare command exited 2 on missing run.json; the Drive run `oaf-f2dc8381e50f447f` has a different reference digest. The archived Git report bundle is report-only and cannot feed the reviewed scorer or paired publisher. Do not repeat an open-ended search.

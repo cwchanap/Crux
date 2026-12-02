@@ -72,6 +72,16 @@ def _write_lock(tmp_path: Path, **overrides: object) -> Path:
     return path
 
 
+def test_canonical_muscriptor_lock_is_frozen_medium_cuda_float32() -> None:
+    path = Path(__file__).resolve().parents[2] / muscriptor_model.DEFAULT_MODEL_LOCK_PATH
+    lock = load_muscriptor_model_lock(path)
+
+    assert lock.checkpoint_variant == "medium"
+    assert lock.checkpoint_revision == "f32236969308476e01fd3aae67357de5feb05a2d"
+    assert lock.device == "cuda"
+    assert lock.dtype == "float32"
+
+
 @pytest.mark.parametrize("configured", [None, "", "relative", "absolute"])
 def test_muscriptor_paths_resolve_consistently_outside_repo(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, configured: str | None

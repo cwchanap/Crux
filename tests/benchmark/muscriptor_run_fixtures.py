@@ -169,6 +169,7 @@ def _install_seams(
     tmp_path: Path,
     *,
     input_hash: str = SHA_B,
+    source_duration_sec: float = 1.0,
 ) -> tuple[MuscriptorModelLock, BackendDescriptor, list[tuple[int, bool]], list[int]]:
     import src.benchmark.muscriptor_corpus_run as run_module
 
@@ -193,7 +194,7 @@ def _install_seams(
             path=tmp_path / f"{simfile_id}.wav",
             source_audio_id=source["source_audio_key"],
             source_audio_sha256=SHA_A,
-            duration_sec=1.0,
+            duration_sec=source_duration_sec,
             content=b"source bytes" if kwargs["load_body"] else None,
         )
 
