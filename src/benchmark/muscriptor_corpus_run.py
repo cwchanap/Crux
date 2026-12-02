@@ -1261,8 +1261,8 @@ def _prior_source_matches(
         current_numeric = _finite_positive(source.duration_sec)
         if previous_numeric is None or current_numeric is None:
             return False
-        if not math.isclose(previous_numeric, current_numeric, rel_tol=0.0, abs_tol=1e-9):
-            return False
+        # The snapshot stores float durations rounded to six decimal places.
+        return previous_numeric == float(quantize_six(current_numeric))
     return True
 
 

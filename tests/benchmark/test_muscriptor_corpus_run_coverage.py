@@ -1258,10 +1258,13 @@ def test_run_fatal_when_existing_run_without_resume(
     assert second.exit_code == 2
 
 
+@pytest.mark.parametrize("source_duration_sec", [1.0, 1 + 1 / 44100])
 def test_run_resume_succeeds_when_evidence_matches(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source_duration_sec: float
 ) -> None:
-    _, descriptor, _, _ = _install_seams(monkeypatch, tmp_path)
+    _, descriptor, _, _ = _install_seams(
+        monkeypatch, tmp_path, source_duration_sec=source_duration_sec
+    )
 
     first = run_muscriptor_corpus(
         _request(tmp_path),
@@ -1271,9 +1274,12 @@ def test_run_resume_succeeds_when_evidence_matches(
     )
     assert first.exit_code == 0
 
+    def no_backend(**_: object):
+        raise AssertionError("matching predictions must be resumed without inference")
+
     resumed = run_muscriptor_corpus(
         _request(tmp_path, resume=True),
-        backend_factory=lambda **_: _healthy_backend(descriptor),
+        backend_factory=no_backend,
         perf_counter=lambda: 0.0,
         clock=lambda: datetime(2026, 8, 14, tzinfo=timezone.utc),
     )
