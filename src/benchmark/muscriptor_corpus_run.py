@@ -1584,22 +1584,6 @@ def run_muscriptor_corpus(
                     )
                     continue
                 if exists and request.resume:
-                    if content is None:
-                        _set_failed(
-                            item,
-                            "prediction_artifact_invalid",
-                            "prediction artifact is unreadable",
-                        )
-                        continue
-                    try:
-                        artifact = read_prediction_artifact(content)
-                    except (PredictionArtifactError, StrictJsonError, TypeError, ValueError):
-                        _set_failed(
-                            item,
-                            "prediction_artifact_invalid",
-                            "prediction artifact is invalid",
-                        )
-                        continue
                     prior_row = resume_rows.get(simfile_id) or {}
                     if not _prior_source_matches(prior_row, state.source):
                         _set_failed(
@@ -1618,14 +1602,41 @@ def run_muscriptor_corpus(
                             "canonical input does not match persisted run evidence",
                         )
                         continue
+                    publication_failed = prior_row.get("runner_failure_code") == (
+                        "prediction_publish_failed"
+                    )
+                    if content is None:
+                        # An I/O failure does not invalidate prior publication evidence.
+                        for field in (
+                            "prediction_path",
+                            "prediction_artifact_sha256",
+                            "wall_time_sec",
+                            "rtf",
+                        ):
+                            if field in prior_row:
+                                item[field] = prior_row[field]
+                        _set_failed(
+                            item,
+                            "prediction_publish_failed"
+                            if publication_failed
+                            else "prediction_artifact_invalid",
+                            "prediction artifact is unreadable",
+                        )
+                        continue
+                    try:
+                        artifact = read_prediction_artifact(content)
+                    except (PredictionArtifactError, StrictJsonError, TypeError, ValueError):
+                        _set_failed(
+                            item,
+                            "prediction_artifact_invalid",
+                            "prediction artifact is invalid",
+                        )
+                        continue
                     # Publication can fail after writing the file and before recording its digest.
                     requires_persisted_artifact_evidence = (
                         "prediction_path" in prior_row
                         or "prediction_artifact_sha256" in prior_row
-                        or (
-                            "input_audio_sha256" in prior_row
-                            and prior_row.get("runner_failure_code") != "prediction_publish_failed"
-                        )
+                        or ("input_audio_sha256" in prior_row and not publication_failed)
                     )
                     if (
                         requires_persisted_artifact_evidence
