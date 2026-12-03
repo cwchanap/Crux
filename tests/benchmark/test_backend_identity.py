@@ -86,6 +86,23 @@ def test_oaf_descriptor_still_requires_every_frozen_identity() -> None:
             normalize_known_backend_descriptor(payload)
 
 
+@pytest.mark.parametrize(
+    "payload",
+    [
+        _oaf_payload(),
+        {**_oaf_payload(), "backend_id": backend_identity.OAF_TF215_BACKEND_ID},
+        _idm_payload(),
+    ],
+)
+def test_repeat_preserving_prediction_schema_is_mu_scriptor_only(payload: dict[str, str]) -> None:
+    assert normalize_known_backend_descriptor(payload) == payload
+
+    with pytest.raises(StrictJsonError, match="prediction_schema"):
+        normalize_known_backend_descriptor(
+            {**payload, "prediction_schema": "crux.drum-prediction-events/v3"}
+        )
+
+
 def test_muscriptor_descriptor_accepts_only_its_frozen_family_shape() -> None:
     assert backend_identity.MUSCRIPTOR_BACKEND_ID == MUSCRIPTOR_BACKEND_ID
     assert backend_identity.MUSCRIPTOR_DESCRIPTOR_SCHEMA == MUSCRIPTOR_DESCRIPTOR_SCHEMA

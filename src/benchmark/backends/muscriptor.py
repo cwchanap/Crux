@@ -12,6 +12,7 @@ from src.benchmark.backend_identity import (
     MUSCRIPTOR_DESCRIPTOR_IDENTITIES,
     MUSCRIPTOR_DESCRIPTOR_KEYS,
     MUSCRIPTOR_DESCRIPTOR_SCHEMA,
+    MUSCRIPTOR_PREDICTION_SCHEMA,
     BackendDescriptor,
     build_descriptor,
     expected_muscriptor_model_id,
@@ -149,6 +150,7 @@ def descriptor_for_lock(lock: MuscriptorModelLock) -> BackendDescriptor:
     payload.update(
         {
             "model_id": expected_muscriptor_model_id(lock),
+            "prediction_schema": MUSCRIPTOR_PREDICTION_SCHEMA,
             "training_data_map_id": lock.training_data_map_id,
             "upstream_source_commit": lock.upstream_source_commit,
         }

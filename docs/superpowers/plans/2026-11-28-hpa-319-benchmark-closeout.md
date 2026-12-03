@@ -6,12 +6,18 @@
 
 ## Approved scope for PR #39
 
-The December 2, 2026 scope decision approves a metrics-only closeout for PR #39. September is the frozen anchor. The [findings report](../../benchmark/2026-08-24-drum-transcription-findings.md) covers the broad full-mix comparison and the original fixed candidate slate. The report counts each exclusion and compares both models on the exact shared successful inputs. Duplicate-event handling is a separate defect. The accepted-reference listening review, reviewed full-mix scores, separation and IDM pilots, and durable retention of the historical evidence refs are follow-up work.
+The December 2, 2026 scope decision approves a metrics-only closeout for PR #39. September is the frozen anchor. The [findings report](../../benchmark/2026-08-24-drum-transcription-findings.md) covers the broad full-mix comparison and the original fixed candidate slate. The report counts each exclusion and compares both models on the exact shared successful inputs. The scope now includes the MuScriptor duplicate-event follow-up below. The accepted-reference listening review, reviewed full-mix scores, separation and IDM pilots, and durable retention of the historical evidence refs are follow-up work.
 
 - [x] Verify the two broad run populations, matching full-mix inputs, and the positive intersection using the existing comparator and typed production reports. Reproduce the paired reports in a fresh destination.
 - [x] Reconcile the fixed 30-candidate comparison against the frozen ranked membership. Pool event counts over the 29 paired songs and record the one fixed-set failure.
 - [x] Prepare one scope-specific findings report. Record the primary run, unchanged retry, exact coverage, runtime, and reproducibility hashes.
 - [ ] Verify GitHub CI on the exact review head. Reconcile HPA-319 after PR review and merge.
+
+### MuScriptor duplicate-event follow-up
+
+- [x] Use a MuScriptor v3 prediction artifact to preserve repeated hits as separate indexed records when their normalized event fields are identical. Reject equal native sort keys with conflicting event fields. The v2 reader and writer keep their original validation rules.
+- [x] Bind the artifact version to the backend descriptor. The new descriptor hash gives v3 predictions and runs their own identities. Exercise publication, one-to-one scoring and exact resume in the corpus runner.
+- [ ] Rerun the 11 previously rejected inputs with the same model and audio fingerprints. Verify that the persisted artifacts preserve every native hit and record the targeted validation separately from the original v2 benchmark.
 
 ## Task 0 — Start two independent preflights
 
