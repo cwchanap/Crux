@@ -26,7 +26,6 @@ from src.benchmark.artifact_io import (
     read_regular_file_no_follow,
 )
 from src.benchmark.backend_identity import (
-    MUSCRIPTOR_PREDICTION_SCHEMA,
     BackendDescriptor,
     JsonValue,
     StrictJsonError,
@@ -68,13 +67,13 @@ from src.benchmark.muscriptor_model import (
     resolve_muscriptor_model_lock_path as _model_lock_path,
 )
 from src.benchmark.prediction_artifact import (
-    PREDICTION_SCHEMA,
     PredictionArtifactError,
     prediction_artifact_matches_audio,
     prediction_artifact_matches_run_row,
     prediction_path,
     publish_prediction_artifact,
     read_prediction_artifact,
+    render_prediction_artifact,
 )
 from src.benchmark.reference_set import ReferenceMappingResult
 from src.benchmark.reference_set_manifest import (
@@ -1245,40 +1244,6 @@ def _resume_snapshot_matches_header(
     return all(prior_snapshot.get(field) == header.get(field) for field in _RUN_IDENTITY_FIELDS)
 
 
-def _has_matching_v2_snapshot(
-    runs_dir: Path,
-    header: Mapping[str, object],
-    descriptor: BackendDescriptor,
-    inference_config: Mapping[str, object],
-) -> bool:
-    legacy_descriptor = dict(descriptor.payload, prediction_schema=PREDICTION_SCHEMA)
-    descriptor_sha = sha256_hex(canonical_json_bytes(legacy_descriptor))
-    legacy_config = dict(inference_config, backend_descriptor_sha256=descriptor_sha)
-    legacy_header = dict(
-        header,
-        backend_descriptor=legacy_descriptor,
-        backend_descriptor_sha256=descriptor_sha,
-        inference_config=legacy_config,
-        inference_config_sha256=inference_config_sha256(legacy_config),
-    )
-    # The source revision can change with the artifact schema upgrade.
-    fields = tuple(
-        field for field in _RUN_IDENTITY_FIELDS if field not in {"run_id", "crux_commit"}
-    )
-    for path in runs_dir.glob("muscriptor-*/run.json"):
-        try:
-            if not path.is_file():
-                continue
-            snapshot = parse_muscriptor_corpus_run(
-                read_regular_file_no_follow(path), expected_run_id=path.parent.name
-            )
-        except (OSError, StrictJsonError, TypeError, ValueError):
-            continue
-        if all(snapshot.get(field) == legacy_header[field] for field in fields):
-            return True
-    return False
-
-
 def _prior_source_matches(
     prior_row: Mapping[str, object],
     source: ResolvedSourceAudio,
@@ -1399,17 +1364,6 @@ def run_muscriptor_corpus(
                 }
         except (OSError, StrictJsonError, ValueError):
             return _fatal_outcome()
-    elif (
-        request.resume
-        and descriptor.payload.get("prediction_schema") == MUSCRIPTOR_PREDICTION_SCHEMA
-        and _has_matching_v2_snapshot(run_dir.parent, header, descriptor, inference_payload)
-    ):
-        return _fatal_outcome(
-            fatal_reason=(
-                "A matching MuScriptor run uses v2 prediction artifacts. Use its original "
-                "checkout to resume it, or omit --resume to start a separate v3 run."
-            )
-        )
 
     if run_path.exists() and not request.resume:
         return _fatal_outcome()
@@ -1585,6 +1539,18 @@ def run_muscriptor_corpus(
                     continue
                 if exists and request.resume:
                     prior_row = resume_rows.get(simfile_id) or {}
+                    for field in (
+                        "source_audio_id",
+                        "source_audio_sha256",
+                        "source_duration_sec",
+                        "input_audio_sha256",
+                        "prediction_path",
+                        "prediction_artifact_sha256",
+                        "wall_time_sec",
+                        "rtf",
+                    ):
+                        if field in prior_row:
+                            item[field] = prior_row[field]
                     if not _prior_source_matches(prior_row, state.source):
                         _set_failed(
                             item,
@@ -1607,14 +1573,6 @@ def run_muscriptor_corpus(
                     )
                     if content is None:
                         # An I/O failure does not invalidate prior publication evidence.
-                        for field in (
-                            "prediction_path",
-                            "prediction_artifact_sha256",
-                            "wall_time_sec",
-                            "rtf",
-                        ):
-                            if field in prior_row:
-                                item[field] = prior_row[field]
                         _set_failed(
                             item,
                             "prediction_publish_failed"
@@ -1632,12 +1590,8 @@ def run_muscriptor_corpus(
                             "prediction artifact is invalid",
                         )
                         continue
-                    # Publication can fail after writing the file and before recording its digest.
-                    requires_persisted_artifact_evidence = (
-                        "prediction_path" in prior_row
-                        or "prediction_artifact_sha256" in prior_row
-                        or ("input_audio_sha256" in prior_row and not publication_failed)
-                    )
+                    # Only a recorded digest binds the row to particular artifact bytes.
+                    requires_persisted_artifact_evidence = "prediction_artifact_sha256" in prior_row
                     if (
                         requires_persisted_artifact_evidence
                         and not prediction_artifact_matches_run_row(
@@ -1736,6 +1690,8 @@ def run_muscriptor_corpus(
                         "MuScriptor prediction mapping failed", code="worker_response_invalid"
                     ) from error
                 try:
+                    rendered_prediction = render_prediction_artifact(mapped)
+                    item["prediction_artifact_sha256"] = sha256_hex(rendered_prediction)
                     published: PublishedArtifact = publish_prediction_artifact(
                         prediction_target, mapped
                     )

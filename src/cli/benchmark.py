@@ -853,7 +853,7 @@ def run_oaf_corpus_command(
 @click.option(
     "--resume",
     is_flag=True,
-    help="Reuse predictions for the same run identity. Omit when upgrading the prediction schema.",
+    help="Reuse compatible prediction artifacts in the output directory.",
 )
 @click.pass_context
 def run_muscriptor_corpus_command(
@@ -906,6 +906,7 @@ def run_muscriptor_corpus_command(
         "device_peak_memory_bytes": outcome.device_peak_memory_bytes,
         "exit_code": outcome.exit_code,
         "failed_count": outcome.failed_count,
+        "fatal_reason": outcome.fatal_reason,
         "peak_process_rss_bytes": outcome.peak_process_rss_bytes,
         "projected_full_wall_time_sec": (
             None
