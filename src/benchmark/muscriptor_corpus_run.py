@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import errno
 import math
 import re
 import resource
@@ -259,6 +260,12 @@ _COMMIT_RE = re.compile(r"[0-9a-f]{40}\Z")
 _HEX_RE = re.compile(r"[0-9a-f]+\Z")
 _SNAPSHOT_DISPOSITIONS = frozenset({"inferred", "resumed", "skipped", "quarantined", "failed"})
 _SNAPSHOT_COUNTS = ("success_count", "failed_count", "skipped_count", "quarantined_count")
+_RESUME_EVIDENCE_FIELDS = (
+    "prediction_path",
+    "prediction_artifact_sha256",
+    "wall_time_sec",
+    "rtf",
+)
 
 
 def _require_commit(value: str) -> str:
@@ -875,6 +882,30 @@ def _read_existing_prediction(path: Path) -> tuple[bool, bytes | None]:
         return True, None
 
 
+_PUBLISH_ENVIRONMENT_ERRNOS = frozenset(
+    value
+    for value in (
+        errno.ENOSPC,
+        errno.EROFS,
+        errno.EACCES,
+        errno.EPERM,
+        getattr(errno, "EDQUOT", None),
+    )
+    if value is not None
+)
+
+
+def _publish_environment_error(error: BaseException) -> OSError | None:
+    current: BaseException | None = error
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, OSError) and current.errno in _PUBLISH_ENVIRONMENT_ERRNOS:
+            return current
+        current = current.__cause__ or current.__context__
+    return None
+
+
 def _cohort_item_from_run_row(
     identity: CohortIdentity,
     row: Mapping[str, object],
@@ -1161,6 +1192,7 @@ def _finalize_scoring_and_outcome(
     device_peak_memory_bytes: int | None = None,
     mappings: Mapping[int, ReferenceMappingResult | None] | None = None,
     output_dir: Path | None = None,
+    fatal_reason: str | None = None,
 ) -> MuscriptorCorpusRunOutcome:
     """Assemble HPA-325 items, score them, and publish canonical reports."""
     reports_path.mkdir(parents=True, exist_ok=True)
@@ -1201,6 +1233,7 @@ def _finalize_scoring_and_outcome(
         projected_full_wall_time_sec=projected_full_wall_time_sec,
         peak_process_rss_bytes=peak_process_rss_bytes,
         device_peak_memory_bytes=device_peak_memory_bytes,
+        fatal_reason=fatal_reason,
     )
 
 
@@ -1378,6 +1411,11 @@ def run_muscriptor_corpus(
             if include_set and simfile_id not in include_set:
                 continue
             row = _snapshot_item(loaded)
+            prior_row = resume_rows.get(simfile_id)
+            if request.resume and prior_row is not None:
+                for field in _RESUME_EVIDENCE_FIELDS:
+                    if field in prior_row:
+                        row[field] = prior_row[field]
             state = _MuscriptorExecutionState(loaded, mappings.get(simfile_id), row)
             states.append(state)
             if simfile_id in exclude_set:
@@ -1539,18 +1577,6 @@ def run_muscriptor_corpus(
                     continue
                 if exists and request.resume:
                     prior_row = resume_rows.get(simfile_id) or {}
-                    for field in (
-                        "source_audio_id",
-                        "source_audio_sha256",
-                        "source_duration_sec",
-                        "input_audio_sha256",
-                        "prediction_path",
-                        "prediction_artifact_sha256",
-                        "wall_time_sec",
-                        "rtf",
-                    ):
-                        if field in prior_row:
-                            item[field] = prior_row[field]
                     if not _prior_source_matches(prior_row, state.source):
                         _set_failed(
                             item,
@@ -1572,7 +1598,8 @@ def run_muscriptor_corpus(
                         "prediction_publish_failed"
                     )
                     if content is None:
-                        # An I/O failure does not invalidate prior publication evidence.
+                        # Preserve prior publication evidence, but fail closed when the bytes
+                        # cannot be verified.
                         _set_failed(
                             item,
                             "prediction_publish_failed"
@@ -1620,8 +1647,11 @@ def run_muscriptor_corpus(
                             "prediction artifact identity mismatch",
                         )
                         continue
+                    exact_prior_artifact = (
+                        prior_row.get("prediction_artifact_sha256") == artifact.artifact_sha256
+                    )
                     for timing_field in ("wall_time_sec", "rtf"):
-                        timing_value = prior_row.get(timing_field)
+                        timing_value = prior_row.get(timing_field) if exact_prior_artifact else None
                         item[timing_field] = (
                             timing_value
                             if (
@@ -1697,6 +1727,13 @@ def run_muscriptor_corpus(
                     )
                 except (OSError, PredictionArtifactError) as error:
                     _set_failed(item, "prediction_publish_failed", error)
+                    environment_error = _publish_environment_error(error)
+                    if environment_error is not None:
+                        fatal_run_error = True
+                        fatal_reason = (
+                            f"prediction_publish_failed: {_bounded_error(environment_error)}"
+                        )
+                        stop_after_poison = True
                 else:
                     item["execution_disposition"] = "inferred"
                     item["prediction_path"] = _prediction_relative_path(
@@ -1796,7 +1833,11 @@ def run_muscriptor_corpus(
             fatal_reason=fatal_reason,
         )
     except (OSError, RuntimeError, TypeError, ValueError, StrictJsonError):
-        return _fatal_outcome()
+        return _fatal_outcome(
+            fatal_reason=fatal_reason,
+            run_id=run_id,
+            run_path=run_path,
+        )
 
     if fatal_backend_error:
         return _fatal_outcome(
@@ -1831,11 +1872,16 @@ def run_muscriptor_corpus(
             device_peak_memory_bytes=device_peak_memory,
             mappings=mappings,
             output_dir=request.output_dir,
+            fatal_reason=fatal_reason,
         )
     except Exception as error:  # pylint: disable=broad-exception-caught
         if interrupted_error is not None:
             raise interrupted_error from error
-        return _fatal_outcome()
+        return _fatal_outcome(
+            fatal_reason=fatal_reason,
+            run_id=run_id,
+            run_path=run_path,
+        )
     if interrupted_error is not None:
         raise interrupted_error
     return outcome

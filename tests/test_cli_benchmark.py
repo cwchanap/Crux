@@ -982,8 +982,8 @@ def test_run_muscriptor_corpus_summary_includes_fatal_reason(tmp_path: Path, mon
         lambda request: MuscriptorCorpusRunOutcome(
             overall_status="failed",
             exit_code=2,
-            run_id=None,
-            run_path=None,
+            run_id="run-123",
+            run_path=tmp_path / "output" / "runs" / "run-123" / "run.json",
             reports_path=None,
             success_count=0,
             failed_count=0,

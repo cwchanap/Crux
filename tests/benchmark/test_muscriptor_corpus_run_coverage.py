@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -1400,6 +1401,138 @@ def test_run_resume_starts_fresh_v3_run_after_v2_upgrade(
     assert all(path.read_bytes() == content for path, content in old_files.items())
 
 
+def test_run_resume_preserves_unattempted_artifact_evidence_after_fatal_checkpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, descriptor, _, _ = _install_seams(monkeypatch, tmp_path)
+    first = run_muscriptor_corpus(
+        _request(tmp_path),
+        backend_factory=lambda **_: _healthy_backend(descriptor),
+        perf_counter=lambda: 0.0,
+        clock=lambda: datetime(2026, 8, 14, tzinfo=timezone.utc),
+    )
+    assert first.exit_code == 0
+    assert first.run_path is not None
+    prior_rows = {
+        row["simfile_id"]: row
+        for row in parse_muscriptor_corpus_run(first.run_path.read_bytes())["items"]
+    }
+
+    real_checkpoint = run_module._write_snapshot_checkpoint
+    checkpoint_calls = 0
+
+    def fail_third_checkpoint(*args: object, **kwargs: object) -> None:
+        nonlocal checkpoint_calls
+        checkpoint_calls += 1
+        if checkpoint_calls == 3:
+            raise OSError("checkpoint write failed")
+        real_checkpoint(*args, **kwargs)
+
+    monkeypatch.setattr(run_module, "_write_snapshot_checkpoint", fail_third_checkpoint)
+
+    def no_backend(**_: object):
+        pytest.fail("matching artifacts must be resumed without inference")
+
+    resumed = run_muscriptor_corpus(
+        _request(tmp_path, resume=True),
+        backend_factory=no_backend,
+        perf_counter=lambda: 0.0,
+        clock=lambda: datetime(2026, 8, 14, tzinfo=timezone.utc),
+    )
+
+    assert resumed.exit_code == 2
+    rows = {
+        row["simfile_id"]: row
+        for row in parse_muscriptor_corpus_run(first.run_path.read_bytes())["items"]
+    }
+    assert rows[10]["execution_disposition"] == "resumed"
+    for simfile_id in (20, 30):
+        assert rows[simfile_id]["runner_failure_code"] == "worker_protocol_failed"
+        for field in ("prediction_artifact_sha256", "wall_time_sec", "rtf"):
+            assert rows[simfile_id][field] == prior_rows[simfile_id][field]
+
+
+def test_run_publish_item_failure_continues_inference(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, descriptor, _, _ = _install_seams(monkeypatch, tmp_path)
+    transcribe_calls: list[int] = []
+
+    class Backend:
+        def descriptor(self) -> BackendDescriptor:
+            return descriptor
+
+        def transcribe(self, audio: CanonicalAudio) -> NativePrediction:
+            transcribe_calls.append(int(audio.source_audio_id.split("/", 1)[0]))
+            return _prediction(audio, descriptor)
+
+        def close(self) -> None:
+            return None
+
+    def fail_publish(*_args: object, **_kwargs: object):
+        raise ArtifactPublicationError("artifact already exists with different bytes")
+
+    monkeypatch.setattr(run_module, "publish_prediction_artifact", fail_publish)
+
+    outcome = run_muscriptor_corpus(
+        _request(tmp_path),
+        backend_factory=lambda **_: Backend(),
+        perf_counter=lambda: 0.0,
+    )
+
+    assert outcome.overall_status == "partial"
+    assert outcome.exit_code == 1
+    assert outcome.fatal_reason is None
+    assert transcribe_calls == [10, 20, 30]
+
+
+@pytest.mark.parametrize("error_number", [errno.ENOSPC, errno.EROFS])
+def test_run_publish_environment_failure_stops_inference(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error_number: int
+) -> None:
+    _, descriptor, _, _ = _install_seams(monkeypatch, tmp_path)
+    transcribe_calls: list[int] = []
+
+    class Backend:
+        def descriptor(self) -> BackendDescriptor:
+            return descriptor
+
+        def transcribe(self, audio: CanonicalAudio) -> NativePrediction:
+            transcribe_calls.append(int(audio.source_audio_id.split("/", 1)[0]))
+            return _prediction(audio, descriptor)
+
+        def close(self) -> None:
+            return None
+
+    def fail_publish(*_args: object, **_kwargs: object):
+        try:
+            raise OSError(error_number, "output filesystem cannot persist artifacts")
+        except OSError as error:
+            raise ArtifactPublicationError("artifact publication failed") from error
+
+    monkeypatch.setattr(run_module, "publish_prediction_artifact", fail_publish)
+
+    outcome = run_muscriptor_corpus(
+        _request(tmp_path),
+        backend_factory=lambda **_: Backend(),
+        perf_counter=lambda: 0.0,
+    )
+
+    assert outcome.overall_status == "failed"
+    assert outcome.exit_code == 2
+    assert outcome.fatal_reason is not None
+    assert "prediction_publish_failed" in outcome.fatal_reason
+    assert transcribe_calls == [10]
+    assert outcome.run_path is not None
+    rows = {
+        row["simfile_id"]: row
+        for row in parse_muscriptor_corpus_run(outcome.run_path.read_bytes())["items"]
+    }
+    assert rows[10]["runner_failure_code"] == "prediction_publish_failed"
+    assert rows[20]["runner_failure_code"] == "worker_protocol_failed"
+    assert rows[30]["runner_failure_code"] == "worker_protocol_failed"
+
+
 def _make_artifact_temporarily_unreadable(
     monkeypatch: pytest.MonkeyPatch, artifact_path: Path
 ) -> None:
@@ -1476,11 +1609,13 @@ def test_run_resume_recovers_valid_artifact_after_publication_error(
     assert resumed.run_path == failed.run_path
     (resumed_row,) = parse_muscriptor_corpus_run(resumed.run_path.read_bytes())["items"]
     assert artifact_path.read_bytes() == content
-    if input_matches:
+    if input_matches or resume_read_error:
         assert resumed.exit_code == 0
         assert resumed_row["execution_disposition"] == "resumed"
         assert request.output_dir / resumed_row["prediction_path"] == artifact_path
         assert resumed_row["prediction_artifact_sha256"] == artifact.artifact_sha256
+        assert resumed_row["wall_time_sec"] == failed_row["wall_time_sec"]
+        assert resumed_row["rtf"] == failed_row["rtf"]
     else:
         assert resumed.exit_code == 1
         assert resumed_row["runner_failure_code"] == "prediction_artifact_invalid"
@@ -1626,6 +1761,50 @@ def test_run_resume_recovers_prediction_output_conflict_rows(
     assert resumed_rows[20]["execution_disposition"] == "resumed"
 
 
+def test_run_resume_does_not_copy_timings_without_matching_artifact_digest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, descriptor, _, _ = _install_seams(monkeypatch, tmp_path)
+    request = replace(_request(tmp_path), include_simfile_ids=(10,))
+    first = run_muscriptor_corpus(
+        request,
+        backend_factory=lambda **_: _healthy_backend(descriptor),
+        perf_counter=lambda: 0.0,
+    )
+    assert first.exit_code == 0
+    assert first.run_path is not None
+    first_snapshot = parse_muscriptor_corpus_run(first.run_path.read_bytes())
+    (first_row,) = first_snapshot["items"]
+
+    failed_row = dict(first_row)
+    failed_row["execution_disposition"] = "failed"
+    failed_row["runner_failure_code"] = "worker_protocol_failed"
+    for field in ("prediction_path", "prediction_artifact_sha256"):
+        failed_row.pop(field, None)
+    failed_snapshot = dict(first_snapshot)
+    failed_snapshot["items"] = [failed_row]
+    failed_snapshot["success_count"] = 0
+    failed_snapshot["failed_count"] = 1
+    failed_snapshot.pop("overall_status", None)
+    failed_snapshot.pop("completed_at", None)
+    write_muscriptor_corpus_run(first.run_path, failed_snapshot)
+
+    def no_backend(**_: object):
+        pytest.fail("a valid artifact must be resumed without inference")
+
+    resumed = run_muscriptor_corpus(
+        replace(request, resume=True),
+        backend_factory=no_backend,
+        perf_counter=lambda: 0.0,
+    )
+
+    assert resumed.exit_code == 0
+    (resumed_row,) = parse_muscriptor_corpus_run(first.run_path.read_bytes())["items"]
+    assert resumed_row["execution_disposition"] == "resumed"
+    assert resumed_row["wall_time_sec"] is None
+    assert resumed_row["rtf"] is None
+
+
 def test_run_resume_recovers_legacy_interrupted_row_without_artifact_digest(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1665,8 +1844,8 @@ def test_run_resume_recovers_legacy_interrupted_row_without_artifact_digest(
     (resumed_row,) = parse_muscriptor_corpus_run(first.run_path.read_bytes())["items"]
     assert resumed_row["execution_disposition"] == "resumed"
     assert resumed_row["prediction_artifact_sha256"] == first_row["prediction_artifact_sha256"]
-    assert resumed_row["wall_time_sec"] == first_row["wall_time_sec"]
-    assert resumed_row["rtf"] == first_row["rtf"]
+    assert resumed_row["wall_time_sec"] is None
+    assert resumed_row["rtf"] is None
     assert artifact_path.read_bytes() == original_content
 
 
@@ -1825,6 +2004,67 @@ def test_run_backend_descriptor_identity_change_is_fatal(
         clock=lambda: datetime(2026, 8, 14, tzinfo=timezone.utc),
     )
     assert outcome.exit_code == 2
+
+
+def test_run_preserves_fatal_reason_when_scoring_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, descriptor, _, _ = _install_seams(monkeypatch, tmp_path)
+
+    def fail_publish(*_args: object, **_kwargs: object):
+        raise OSError(errno.ENOSPC, "output filesystem cannot persist artifacts")
+
+    def fail_scoring(*_args: object, **_kwargs: object):
+        raise OSError("reporting failed")
+
+    monkeypatch.setattr(run_module, "publish_prediction_artifact", fail_publish)
+    monkeypatch.setattr(run_module, "_finalize_scoring_and_outcome", fail_scoring)
+
+    outcome = run_muscriptor_corpus(
+        _request(tmp_path),
+        backend_factory=lambda **_: _healthy_backend(descriptor),
+        perf_counter=lambda: 0.0,
+    )
+
+    assert outcome.exit_code == 2
+    assert outcome.run_id is not None
+    assert outcome.run_path is not None
+    assert outcome.fatal_reason is not None
+    assert "prediction_publish_failed" in outcome.fatal_reason
+
+
+def test_run_preserves_fatal_reason_when_final_checkpoint_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_seams(monkeypatch, tmp_path)
+    construction_error = ValueError("locked device is unavailable")
+
+    def factory(**_: object):
+        raise construction_error
+
+    real_checkpoint = run_module._write_snapshot_checkpoint
+    checkpoint_calls = 0
+
+    def fail_final_checkpoint(*args: object, **kwargs: object) -> None:
+        nonlocal checkpoint_calls
+        checkpoint_calls += 1
+        if checkpoint_calls == 4:
+            raise OSError("final checkpoint write failed")
+        real_checkpoint(*args, **kwargs)
+
+    monkeypatch.setattr(run_module, "_write_snapshot_checkpoint", fail_final_checkpoint)
+
+    outcome = run_muscriptor_corpus(
+        _request(tmp_path),
+        backend_factory=factory,
+        perf_counter=lambda: 0.0,
+    )
+
+    assert outcome.exit_code == 2
+    assert outcome.run_id is not None
+    assert outcome.run_path is not None
+    assert outcome.fatal_reason is not None
+    assert str(construction_error) in outcome.fatal_reason
 
 
 def test_run_backend_close_error_recorded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

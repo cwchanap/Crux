@@ -925,7 +925,7 @@ def run_muscriptor_corpus_command(
     standard_output.write(canonical_json_bytes(payload, trailing_newline=True))
     standard_output.flush()
     if outcome.exit_code:
-        if outcome.run_path is None and outcome.fatal_reason:
+        if outcome.fatal_reason:
             click.echo(outcome.fatal_reason, err=True)
         ctx.exit(outcome.exit_code)
 
