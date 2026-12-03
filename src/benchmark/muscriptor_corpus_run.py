@@ -22,11 +22,11 @@ from pathlib import Path
 from typing import Literal, TypeAlias
 
 from src.benchmark.artifact_io import (
-    ArtifactPublicationError,
     PublishedArtifact,
     read_regular_file_no_follow,
 )
 from src.benchmark.backend_identity import (
+    MUSCRIPTOR_PREDICTION_SCHEMA,
     BackendDescriptor,
     JsonValue,
     StrictJsonError,
@@ -68,6 +68,7 @@ from src.benchmark.muscriptor_model import (
     resolve_muscriptor_model_lock_path as _model_lock_path,
 )
 from src.benchmark.prediction_artifact import (
+    PREDICTION_SCHEMA,
     PredictionArtifactError,
     prediction_artifact_matches_audio,
     prediction_artifact_matches_run_row,
@@ -1244,6 +1245,40 @@ def _resume_snapshot_matches_header(
     return all(prior_snapshot.get(field) == header.get(field) for field in _RUN_IDENTITY_FIELDS)
 
 
+def _has_matching_v2_snapshot(
+    runs_dir: Path,
+    header: Mapping[str, object],
+    descriptor: BackendDescriptor,
+    inference_config: Mapping[str, object],
+) -> bool:
+    legacy_descriptor = dict(descriptor.payload, prediction_schema=PREDICTION_SCHEMA)
+    descriptor_sha = sha256_hex(canonical_json_bytes(legacy_descriptor))
+    legacy_config = dict(inference_config, backend_descriptor_sha256=descriptor_sha)
+    legacy_header = dict(
+        header,
+        backend_descriptor=legacy_descriptor,
+        backend_descriptor_sha256=descriptor_sha,
+        inference_config=legacy_config,
+        inference_config_sha256=inference_config_sha256(legacy_config),
+    )
+    # The source revision can change with the artifact schema upgrade.
+    fields = tuple(
+        field for field in _RUN_IDENTITY_FIELDS if field not in {"run_id", "crux_commit"}
+    )
+    for path in runs_dir.glob("muscriptor-*/run.json"):
+        try:
+            if not path.is_file():
+                continue
+            snapshot = parse_muscriptor_corpus_run(
+                read_regular_file_no_follow(path), expected_run_id=path.parent.name
+            )
+        except (OSError, StrictJsonError, TypeError, ValueError):
+            continue
+        if all(snapshot.get(field) == legacy_header[field] for field in fields):
+            return True
+    return False
+
+
 def _prior_source_matches(
     prior_row: Mapping[str, object],
     source: ResolvedSourceAudio,
@@ -1364,6 +1399,17 @@ def run_muscriptor_corpus(
                 }
         except (OSError, StrictJsonError, ValueError):
             return _fatal_outcome()
+    elif (
+        request.resume
+        and descriptor.payload.get("prediction_schema") == MUSCRIPTOR_PREDICTION_SCHEMA
+        and _has_matching_v2_snapshot(run_dir.parent, header, descriptor, inference_payload)
+    ):
+        return _fatal_outcome(
+            fatal_reason=(
+                "A matching MuScriptor run uses v2 prediction artifacts. Use its original "
+                "checkout to resume it, or omit --resume to start a separate v3 run."
+            )
+        )
 
     if run_path.exists() and not request.resume:
         return _fatal_outcome()
@@ -1562,18 +1608,32 @@ def run_muscriptor_corpus(
                             "source evidence does not match persisted run evidence",
                         )
                         continue
-                    has_persisted_artifact_evidence = any(
-                        field in prior_row
-                        for field in (
-                            "prediction_path",
-                            "prediction_artifact_sha256",
-                            "input_audio_sha256",
+                    if (
+                        prior_row.get("input_audio_sha256", audio.input_audio_sha256)
+                        != audio.input_audio_sha256
+                    ):
+                        _set_failed(
+                            item,
+                            "prediction_artifact_invalid",
+                            "canonical input does not match persisted run evidence",
+                        )
+                        continue
+                    # Publication can fail after writing the file and before recording its digest.
+                    requires_persisted_artifact_evidence = (
+                        "prediction_path" in prior_row
+                        or "prediction_artifact_sha256" in prior_row
+                        or (
+                            "input_audio_sha256" in prior_row
+                            and prior_row.get("runner_failure_code") != "prediction_publish_failed"
                         )
                     )
-                    if has_persisted_artifact_evidence and not prediction_artifact_matches_run_row(
-                        artifact,
-                        prior_row,
-                        expected_input_view_id=MUSCRIPTOR_FULL_MIX_INPUT_VIEW_ID,
+                    if (
+                        requires_persisted_artifact_evidence
+                        and not prediction_artifact_matches_run_row(
+                            artifact,
+                            prior_row,
+                            expected_input_view_id=MUSCRIPTOR_FULL_MIX_INPUT_VIEW_ID,
+                        )
                     ):
                         _set_failed(
                             item,
@@ -1664,17 +1724,21 @@ def run_muscriptor_corpus(
                     raise MuscriptorBackendError(
                         "MuScriptor prediction mapping failed", code="worker_response_invalid"
                     ) from error
-                published: PublishedArtifact = publish_prediction_artifact(
-                    prediction_target, mapped
-                )
-                item["execution_disposition"] = "inferred"
-                item["prediction_path"] = _prediction_relative_path(
-                    prediction_target, request.output_dir
-                )
-                item["prediction_artifact_sha256"] = published.sha256
-                current_device_peak_memory = _device_peak_memory_bytes(backend)
-                if current_device_peak_memory is not None:
-                    device_peak_memory = current_device_peak_memory
+                try:
+                    published: PublishedArtifact = publish_prediction_artifact(
+                        prediction_target, mapped
+                    )
+                except (OSError, PredictionArtifactError) as error:
+                    _set_failed(item, "prediction_publish_failed", error)
+                else:
+                    item["execution_disposition"] = "inferred"
+                    item["prediction_path"] = _prediction_relative_path(
+                        prediction_target, request.output_dir
+                    )
+                    item["prediction_artifact_sha256"] = published.sha256
+                    current_device_peak_memory = _device_peak_memory_bytes(backend)
+                    if current_device_peak_memory is not None:
+                        device_peak_memory = current_device_peak_memory
             except MuscriptorBackendError as error:
                 runner_code, disposition = classify_muscriptor_backend_error(error.code)
                 if disposition == "fatal_preflight":
@@ -1685,8 +1749,6 @@ def run_muscriptor_corpus(
                 else:
                     _set_failed(item, runner_code or "worker_protocol_failed", error)
                     stop_after_poison = disposition == "poison"
-            except (ArtifactPublicationError, PredictionArtifactError) as error:
-                _set_failed(item, "prediction_publish_failed", error)
             except (OSError, RuntimeError, TypeError, ValueError) as error:
                 _set_failed(item, "prediction_artifact_invalid", error)
             except Exception:  # pylint: disable=broad-exception-caught

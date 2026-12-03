@@ -850,7 +850,11 @@ def run_oaf_corpus_command(
     type=click.IntRange(0, MAX_SIMFILE_ID),
     multiple=True,
 )
-@click.option("--resume", is_flag=True)
+@click.option(
+    "--resume",
+    is_flag=True,
+    help="Reuse predictions for the same run identity. Omit when upgrading the prediction schema.",
+)
 @click.pass_context
 def run_muscriptor_corpus_command(
     ctx: click.Context,
@@ -920,6 +924,8 @@ def run_muscriptor_corpus_command(
     standard_output.write(canonical_json_bytes(payload, trailing_newline=True))
     standard_output.flush()
     if outcome.exit_code:
+        if outcome.run_path is None and outcome.fatal_reason:
+            click.echo(outcome.fatal_reason, err=True)
         ctx.exit(outcome.exit_code)
 
 
