@@ -40,9 +40,9 @@ RTF is measured inference seconds per second of source audio. The frozen OaF run
 
 ## Duplicate-event follow-up
 
-A targeted rerun on a Tesla T4 published v3 predictions for all 11 previously rejected recordings. Run `muscriptor-f5b40d8eae2043f0` executed at `66684107fa7e624750a1b1df84b23d318d532a38` with the locked model and the same source and canonical audio fingerprints. Its 38,516 native hits included 56 duplicate groups with 62 additional occurrences. All 11 recordings matched their earlier trace counts and duplicate groups. Version 3 stores each occurrence as a distinct indexed event, so the scorer can count any unmatched copy as a false positive.
+A targeted rerun on a Tesla T4 published v3 predictions for all 11 previously rejected recordings. Run `muscriptor-f5b40d8eae2043f0` executed at `66684107fa7e624750a1b1df84b23d318d532a38` with the locked model and the same source and canonical audio fingerprints. Its 38,516 native hits included 56 duplicate groups with 62 additional occurrences. All 11 recordings matched their earlier trace counts and duplicate groups. Version 3 stores each occurrence as a distinct indexed event. The scorer can count unmatched mapped copies as false positives. The 49 mapped groups contained 49 additional occurrences, and the seven unmapped groups contained 13. The unmapped occurrences count toward native coverage and are omitted from scoring.
 
-Fresh execution took 1,227.992 seconds. Resume took 173.127 seconds, started zero inference backends, and reused all 11 prediction artifacts and six score reports byte-for-byte. The stock comparator paired all 11 recordings with OaF and reported zero input mismatches. The broad and fixed tables above report the original v2 comparison. The v3 checkout reproduced that comparison byte-for-byte.
+Fresh execution took 1,227.992 seconds. Resume took 173.127 seconds, started zero inference backends, and reused all 11 prediction artifacts and six score reports byte-for-byte. The stock comparator paired all 11 recordings with OaF and reported zero input mismatches. The broad and fixed tables above report the original v2 comparison. The v3 checkout reproduced its summary and paired per-song CSV byte-for-byte using the first-pass v2 snapshot.
 
 | Follow-up evidence | SHA-256 |
 | --- | --- |
@@ -53,7 +53,7 @@ Fresh execution took 1,227.992 seconds. Resume took 173.127 seconds, started zer
 
 ## Reproducibility
 
-Frozen OaF run `oaf-f2dc8381e50f447f` executed at `666f5e0240fff8983d49720e59c36e4535b46c34`. MuScriptor run `muscriptor-5131464daf472f56` executed at `915dd67c934807b3dd601d31bd43e691dcbca6c2`. Both used the view `crux.oaf-full-mix-mono44k1-pcm16/v1` and `crux.single-cohort-scoring/v1`. The candidate membership is bound by the retained fixed scope digest.
+Frozen OaF run `oaf-f2dc8381e50f447f` executed at `666f5e0240fff8983d49720e59c36e4535b46c34`. MuScriptor run `muscriptor-5131464daf472f56` executed at `915dd67c934807b3dd601d31bd43e691dcbca6c2`, available in the retained private source bundle. Both used the view `crux.oaf-full-mix-mono44k1-pcm16/v1` and `crux.single-cohort-scoring/v1`. The candidate membership is bound by the retained fixed scope digest.
 
 | Evidence | SHA-256 |
 | --- | --- |
@@ -69,16 +69,28 @@ Frozen OaF run `oaf-f2dc8381e50f447f` executed at `666f5e0240fff8983d49720e59c36
 | Broad `paired_per_song.csv` | `acf5fffc75c623d47ff8cc8cb7f55cbab2bac7609588d5dc31910d9f7654ba31` |
 | Broad typed `verification.json` | `9433075be13b9bcb259a5e0bbae44bffb8e13ae932ccf4aca386d95a691d68e7` |
 
-Set these paths relative to the checkout or an authorized local evidence copy. Keep each run's six-file `reports/` directory beside its `run.json`. Rebuild the broad comparison in a fresh directory and check `summary.json` and `paired_per_song.csv` against the table. The retained `verification.json` records the independent typed audit.
+Run the comparison from the PR #39 checkout with Crux installed. Public commit `ede4768b852bd7c9cf7a1ddc01ef45b991c74207` also has the historical comparator code. Point `EVIDENCE_DIR` at the retained September evidence or an authorized local copy, and keep each run's six-file `reports/` directory beside its `run.json`. The first-pass MuScriptor snapshot yields the published summary digest. The retry snapshot yields the same paired per-song CSV and F1 values, with a different summary digest because measured and projected wall time and peak process RSS changed. The retained `verification.json` records the independent typed audit.
 
 ```bash
+EVIDENCE_DIR=/path/to/authorized/september-evidence
+OAF_RUN="$EVIDENCE_DIR/oaf-broad/runs/oaf-f2dc8381e50f447f/run.json"
+MUSCRIPTOR_RUN="$EVIDENCE_DIR/muscriptor-broad-attempt1/broad/runs/muscriptor-5131464daf472f56/run.json"
+REFERENCE_MANIFEST="$EVIDENCE_DIR/reference/manifests/4f5d5e859650cb78a9f78697e8f19ab1ac3e7ea3c86dbea0e1f00c876357c7a3.jsonl"
+TIMING_MANIFEST="$EVIDENCE_DIR/timing/manifests/372979d42fff94438fe8d844fca2770d430a3c0898a306a4bc46bd8b2887e38f.jsonl"
+FIXED_SCOPE="$EVIDENCE_DIR/oaf-fixed-candidate-metrics/scope.json"
+COMPARISON_DIR="$(mktemp -d)"
+
 crux benchmark compare-oaf-muscriptor \
   --oaf-run "$OAF_RUN" \
   --muscriptor-run "$MUSCRIPTOR_RUN" \
   --manifest "$REFERENCE_MANIFEST" \
   --timing-manifest "$TIMING_MANIFEST" \
   --output-dir "$COMPARISON_DIR"
+
+sha256sum "$COMPARISON_DIR/summary.json" "$COMPARISON_DIR/paired_per_song.csv"
 ```
+
+Check the output digests against the table.
 
 From the checkout with Crux installed, pool the typed per-song counts over the broad pair intersection and then over its intersection with the frozen candidate membership.
 
