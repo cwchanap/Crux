@@ -1349,6 +1349,48 @@ def test_run_publishes_scores_and_resumes_repeated_native_hits(
     assert artifact_path.read_bytes() == original
 
 
+def test_run_repeated_unmapped_native_hits_count_coverage_but_not_score(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, descriptor, _, _ = _install_seams(monkeypatch, tmp_path)
+    request = replace(_request(tmp_path), include_simfile_ids=(10,))
+
+    class RepeatedUnmappedBackend:
+        def descriptor(self) -> BackendDescriptor:
+            return descriptor
+
+        def transcribe(self, audio: CanonicalAudio) -> NativePrediction:
+            prediction = _prediction(audio, descriptor)
+            (hit,) = prediction.events
+            unmapped = replace(hit, native_class_id="drums:midi_127", native_midi_note=127)
+            return replace(prediction, events=(unmapped, unmapped))
+
+        def close(self) -> None:
+            return None
+
+    outcome = run_muscriptor_corpus(
+        request,
+        backend_factory=lambda **_: RepeatedUnmappedBackend(),
+    )
+
+    assert outcome.exit_code == 0
+    assert outcome.run_path is not None
+    assert outcome.reports_path is not None
+    (row,) = parse_muscriptor_corpus_run(outcome.run_path.read_bytes())["items"]
+    artifact = read_prediction_artifact((request.output_dir / row["prediction_path"]).read_bytes())
+    assert artifact.event_count == 2
+    assert all(event.mapping_status == "unmapped" for event in artifact.prediction.events)
+
+    report = load_published_cohort_reports(outcome.reports_path)
+    (item,) = report.items
+    assert item.prediction_native_event_count == 2
+    assert item.prediction_mapped_event_count == 0
+    assert item.prediction_unmapped_event_count == 2
+    assert item.prediction_native_class_counts == (("drums:midi_127", 2),)
+    (score,) = (row for row in report.songs if row.mode == "raw" and row.tolerance_ms == 50)
+    assert (score.true_positives, score.false_positives, score.false_negatives) == (0, 0, 1)
+
+
 def test_run_resume_starts_fresh_v3_run_after_v2_upgrade(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1428,28 +1470,78 @@ def test_run_resume_preserves_unattempted_artifact_evidence_after_fatal_checkpoi
             raise OSError("checkpoint write failed")
         real_checkpoint(*args, **kwargs)
 
-    monkeypatch.setattr(run_module, "_write_snapshot_checkpoint", fail_third_checkpoint)
-
     def no_backend(**_: object):
         pytest.fail("matching artifacts must be resumed without inference")
 
-    resumed = run_muscriptor_corpus(
-        _request(tmp_path, resume=True),
-        backend_factory=no_backend,
-        perf_counter=lambda: 0.0,
-        clock=lambda: datetime(2026, 8, 14, tzinfo=timezone.utc),
-    )
+    with monkeypatch.context() as checkpoint_failure:
+        checkpoint_failure.setattr(run_module, "_write_snapshot_checkpoint", fail_third_checkpoint)
+        interrupted = run_muscriptor_corpus(
+            _request(tmp_path, resume=True),
+            backend_factory=no_backend,
+            perf_counter=lambda: 0.0,
+            clock=lambda: datetime(2026, 8, 14, tzinfo=timezone.utc),
+        )
 
-    assert resumed.exit_code == 2
+    assert interrupted.exit_code == 2
+    assert interrupted.fatal_reason is not None
+    assert "checkpoint write failed" in interrupted.fatal_reason
     rows = {
         row["simfile_id"]: row
         for row in parse_muscriptor_corpus_run(first.run_path.read_bytes())["items"]
     }
     assert rows[10]["execution_disposition"] == "resumed"
+    evidence_fields = (
+        "source_audio_id",
+        "source_audio_sha256",
+        "source_duration_sec",
+        "input_audio_sha256",
+        "prediction_path",
+        "prediction_artifact_sha256",
+        "wall_time_sec",
+        "rtf",
+    )
     for simfile_id in (20, 30):
         assert rows[simfile_id]["runner_failure_code"] == "worker_protocol_failed"
-        for field in ("prediction_artifact_sha256", "wall_time_sec", "rtf"):
+        for field in evidence_fields:
             assert rows[simfile_id][field] == prior_rows[simfile_id][field]
+
+    followup = run_muscriptor_corpus(
+        _request(tmp_path, resume=True),
+        backend_factory=no_backend,
+        perf_counter=lambda: 0.0,
+        clock=lambda: datetime(2026, 8, 14, tzinfo=timezone.utc),
+    )
+    assert followup.exit_code == 0
+    rows = {
+        row["simfile_id"]: row
+        for row in parse_muscriptor_corpus_run(first.run_path.read_bytes())["items"]
+    }
+    assert all(row["execution_disposition"] == "resumed" for row in rows.values())
+
+
+def test_run_publish_failure_before_link_does_not_record_phantom_digest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, descriptor, _, _ = _install_seams(monkeypatch, tmp_path)
+    request = replace(_request(tmp_path), include_simfile_ids=(10,))
+
+    def fail_before_link(*_args: object, **_kwargs: object):
+        raise ArtifactPublicationError("artifact storage is full before linking")
+
+    monkeypatch.setattr(run_module, "publish_prediction_artifact", fail_before_link)
+
+    outcome = run_muscriptor_corpus(
+        request,
+        backend_factory=lambda **_: _healthy_backend(descriptor),
+        perf_counter=lambda: 0.0,
+    )
+
+    assert outcome.exit_code == 1
+    assert outcome.run_path is not None
+    (row,) = parse_muscriptor_corpus_run(outcome.run_path.read_bytes())["items"]
+    assert row["runner_failure_code"] == "prediction_publish_failed"
+    assert "prediction_path" not in row
+    assert "prediction_artifact_sha256" not in row
 
 
 def test_run_publish_item_failure_continues_inference(
@@ -1609,7 +1701,7 @@ def test_run_resume_recovers_valid_artifact_after_publication_error(
     assert resumed.run_path == failed.run_path
     (resumed_row,) = parse_muscriptor_corpus_run(resumed.run_path.read_bytes())["items"]
     assert artifact_path.read_bytes() == content
-    if input_matches or resume_read_error:
+    if input_matches:
         assert resumed.exit_code == 0
         assert resumed_row["execution_disposition"] == "resumed"
         assert request.output_dir / resumed_row["prediction_path"] == artifact_path
@@ -1619,6 +1711,7 @@ def test_run_resume_recovers_valid_artifact_after_publication_error(
     else:
         assert resumed.exit_code == 1
         assert resumed_row["runner_failure_code"] == "prediction_artifact_invalid"
+        assert resumed_row["input_audio_sha256"] == failed_row["input_audio_sha256"]
         assert resumed_row["prediction_artifact_sha256"] == artifact.artifact_sha256
 
 
@@ -2033,6 +2126,30 @@ def test_run_preserves_fatal_reason_when_scoring_fails(
     assert "prediction_publish_failed" in outcome.fatal_reason
 
 
+def test_run_scoring_failure_sets_fatal_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, descriptor, _, _ = _install_seams(monkeypatch, tmp_path)
+
+    def fail_scoring(*_args: object, **_kwargs: object):
+        raise OSError("reporting failed")
+
+    monkeypatch.setattr(run_module, "_finalize_scoring_and_outcome", fail_scoring)
+
+    outcome = run_muscriptor_corpus(
+        _request(tmp_path),
+        backend_factory=lambda **_: _healthy_backend(descriptor),
+        perf_counter=lambda: 0.0,
+    )
+
+    assert outcome.exit_code == 2
+    assert outcome.run_id is not None
+    assert outcome.run_path is not None
+    assert outcome.fatal_reason is not None
+    assert "scoring_failed" in outcome.fatal_reason
+    assert "reporting failed" in outcome.fatal_reason
+
+
 def test_run_preserves_fatal_reason_when_final_checkpoint_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2065,6 +2182,196 @@ def test_run_preserves_fatal_reason_when_final_checkpoint_fails(
     assert outcome.run_path is not None
     assert outcome.fatal_reason is not None
     assert str(construction_error) in outcome.fatal_reason
+
+
+def test_run_final_checkpoint_failure_sets_fatal_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, descriptor, _, _ = _install_seams(monkeypatch, tmp_path)
+    real_checkpoint = run_module._write_snapshot_checkpoint
+
+    def fail_final_checkpoint(*args: object, **kwargs: object) -> None:
+        if "overall_status" in kwargs:
+            raise OSError("final checkpoint write failed")
+        real_checkpoint(*args, **kwargs)
+
+    monkeypatch.setattr(run_module, "_write_snapshot_checkpoint", fail_final_checkpoint)
+
+    outcome = run_muscriptor_corpus(
+        _request(tmp_path),
+        backend_factory=lambda **_: _healthy_backend(descriptor),
+        perf_counter=lambda: 0.0,
+    )
+
+    assert outcome.exit_code == 2
+    assert outcome.run_id is not None
+    assert outcome.run_path is not None
+    assert outcome.fatal_reason is not None
+    assert "final checkpoint write failed" in outcome.fatal_reason
+
+
+def test_run_unexpected_inference_error_sets_fatal_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, descriptor, _, _ = _install_seams(monkeypatch, tmp_path)
+
+    class UnexpectedError(Exception):
+        pass
+
+    class UnexpectedBackend:
+        def descriptor(self) -> BackendDescriptor:
+            return descriptor
+
+        def transcribe(self, audio: CanonicalAudio) -> NativePrediction:
+            raise UnexpectedError("backend invariant exploded")
+
+        def close(self) -> None:
+            return None
+
+    outcome = run_muscriptor_corpus(
+        _request(tmp_path),
+        backend_factory=lambda **_: UnexpectedBackend(),
+        perf_counter=lambda: 0.0,
+    )
+
+    assert outcome.exit_code == 2
+    assert outcome.fatal_reason is not None
+    assert "backend invariant exploded" in outcome.fatal_reason
+
+
+def test_run_final_checkpoint_failure_reraises_interrupt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, descriptor, _, _ = _install_seams(monkeypatch, tmp_path)
+
+    class InterruptingBackend:
+        def descriptor(self) -> BackendDescriptor:
+            return descriptor
+
+        def transcribe(self, audio: CanonicalAudio) -> NativePrediction:
+            raise KeyboardInterrupt
+
+        def close(self) -> None:
+            return None
+
+    real_checkpoint = run_module._write_snapshot_checkpoint
+
+    def fail_final_checkpoint(*args: object, **kwargs: object) -> None:
+        if "overall_status" in kwargs:
+            raise OSError("final checkpoint write failed")
+        real_checkpoint(*args, **kwargs)
+
+    monkeypatch.setattr(run_module, "_write_snapshot_checkpoint", fail_final_checkpoint)
+
+    with pytest.raises(KeyboardInterrupt):
+        run_muscriptor_corpus(
+            _request(tmp_path),
+            backend_factory=lambda **_: InterruptingBackend(),
+            perf_counter=lambda: 0.0,
+        )
+
+
+def test_run_final_reload_failure_reraises_interrupt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, descriptor, _, _ = _install_seams(monkeypatch, tmp_path)
+
+    class InterruptingBackend:
+        def descriptor(self) -> BackendDescriptor:
+            return descriptor
+
+        def transcribe(self, audio: CanonicalAudio) -> NativePrediction:
+            raise KeyboardInterrupt
+
+        def close(self) -> None:
+            return None
+
+    def fail_final_parse(*_args: object, **_kwargs: object) -> None:
+        raise StrictJsonError("final checkpoint is invalid")
+
+    monkeypatch.setattr(run_module, "parse_muscriptor_corpus_run", fail_final_parse)
+
+    with pytest.raises(KeyboardInterrupt):
+        run_muscriptor_corpus(
+            _request(tmp_path),
+            backend_factory=lambda **_: InterruptingBackend(),
+            perf_counter=lambda: 0.0,
+        )
+
+
+def test_run_final_reload_failure_sets_fatal_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, descriptor, _, _ = _install_seams(monkeypatch, tmp_path)
+
+    def fail_final_parse(*_args: object, **_kwargs: object) -> None:
+        raise StrictJsonError("final checkpoint is invalid")
+
+    monkeypatch.setattr(run_module, "parse_muscriptor_corpus_run", fail_final_parse)
+
+    outcome = run_muscriptor_corpus(
+        _request(tmp_path),
+        backend_factory=lambda **_: _healthy_backend(descriptor),
+        perf_counter=lambda: 0.0,
+    )
+
+    assert outcome.exit_code == 2
+    assert outcome.run_id is not None
+    assert outcome.run_path is not None
+    assert outcome.fatal_reason is not None
+    assert "checkpoint_reload_failed" in outcome.fatal_reason
+    assert "final checkpoint is invalid" in outcome.fatal_reason
+
+
+def test_run_final_reload_failure_preserves_fatal_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, descriptor, _, _ = _install_seams(monkeypatch, tmp_path)
+
+    def fail_publish(*_args: object, **_kwargs: object):
+        raise OSError(errno.ENOSPC, "output filesystem cannot persist artifacts")
+
+    def fail_final_parse(*_args: object, **_kwargs: object) -> None:
+        raise StrictJsonError("final checkpoint is invalid")
+
+    monkeypatch.setattr(run_module, "publish_prediction_artifact", fail_publish)
+    monkeypatch.setattr(run_module, "parse_muscriptor_corpus_run", fail_final_parse)
+
+    outcome = run_muscriptor_corpus(
+        _request(tmp_path),
+        backend_factory=lambda **_: _healthy_backend(descriptor),
+        perf_counter=lambda: 0.0,
+    )
+
+    assert outcome.exit_code == 2
+    assert outcome.run_id is not None
+    assert outcome.run_path is not None
+    assert outcome.fatal_reason is not None
+    assert "prediction_publish_failed" in outcome.fatal_reason
+
+
+def test_run_fatal_backend_outcome_reraises_close_interrupt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, descriptor, _, _ = _install_seams(monkeypatch, tmp_path)
+    altered = replace(descriptor, sha256="z" * 64)
+
+    class BadDescriptorBackend:
+        def descriptor(self) -> BackendDescriptor:
+            return altered
+
+        def transcribe(self, audio: CanonicalAudio) -> NativePrediction:
+            return _prediction(audio, altered)
+
+        def close(self) -> None:
+            raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        run_muscriptor_corpus(
+            _request(tmp_path),
+            backend_factory=lambda **_: BadDescriptorBackend(),
+            perf_counter=lambda: 0.0,
+        )
 
 
 def test_run_backend_close_error_recorded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

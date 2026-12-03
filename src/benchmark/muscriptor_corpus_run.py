@@ -68,6 +68,7 @@ from src.benchmark.muscriptor_model import (
     resolve_muscriptor_model_lock_path as _model_lock_path,
 )
 from src.benchmark.prediction_artifact import (
+    MappedPrediction,
     PredictionArtifactError,
     prediction_artifact_matches_audio,
     prediction_artifact_matches_run_row,
@@ -261,6 +262,10 @@ _HEX_RE = re.compile(r"[0-9a-f]+\Z")
 _SNAPSHOT_DISPOSITIONS = frozenset({"inferred", "resumed", "skipped", "quarantined", "failed"})
 _SNAPSHOT_COUNTS = ("success_count", "failed_count", "skipped_count", "quarantined_count")
 _RESUME_EVIDENCE_FIELDS = (
+    "source_audio_id",
+    "source_audio_sha256",
+    "source_duration_sec",
+    "input_audio_sha256",
     "prediction_path",
     "prediction_artifact_sha256",
     "wall_time_sec",
@@ -852,6 +857,21 @@ def _set_failed(item: dict[str, object], code: str, error: BaseException | str) 
     )
 
 
+def _set_resume_rejection_failed(
+    item: dict[str, object],
+    prior_row: Mapping[str, object],
+    code: str,
+    error: BaseException | str,
+) -> None:
+    if prior_row:
+        for field in _RESUME_EVIDENCE_FIELDS:
+            if field in prior_row:
+                item[field] = prior_row[field]
+            else:
+                item.pop(field, None)
+    _set_failed(item, code, error)
+
+
 def _set_skipped(item: dict[str, object]) -> None:
     item["execution_disposition"] = "skipped"
     item["runner_failure_code"] = "explicitly_skipped"
@@ -904,6 +924,16 @@ def _publish_environment_error(error: BaseException) -> OSError | None:
             return current
         current = current.__cause__ or current.__context__
     return None
+
+
+def _linked_prediction_artifact_sha256(path: Path, prediction: MappedPrediction) -> str | None:
+    try:
+        content = read_regular_file_no_follow(path)
+        if content != render_prediction_artifact(prediction):
+            return None
+    except (OSError, PredictionArtifactError):
+        return None
+    return sha256_hex(content)
 
 
 def _cohort_item_from_run_row(
@@ -1530,8 +1560,18 @@ def run_muscriptor_corpus(
                 _remove_temporary_input(canonical_path, input_root)
                 try:
                     _write_snapshot_checkpoint(run_path, header, (s.snapshot for s in states))
-                except (OSError, RuntimeError, TypeError, ValueError, StrictJsonError):
+                except (
+                    OSError,
+                    RuntimeError,
+                    TypeError,
+                    ValueError,
+                    StrictJsonError,
+                ) as checkpoint_error:
                     fatal_run_error = True
+                    if fatal_reason is None:
+                        fatal_reason = (
+                            f"checkpoint_write_failed: {_bounded_error(checkpoint_error)}"
+                        )
                     stop_after_poison = True
                     break
                 continue
@@ -1558,8 +1598,18 @@ def run_muscriptor_corpus(
                 _remove_temporary_input(canonical_path, input_root)
                 try:
                     _write_snapshot_checkpoint(run_path, header, (s.snapshot for s in states))
-                except (OSError, RuntimeError, TypeError, ValueError, StrictJsonError):
+                except (
+                    OSError,
+                    RuntimeError,
+                    TypeError,
+                    ValueError,
+                    StrictJsonError,
+                ) as checkpoint_error:
                     fatal_run_error = True
+                    if fatal_reason is None:
+                        fatal_reason = (
+                            f"checkpoint_write_failed: {_bounded_error(checkpoint_error)}"
+                        )
                     stop_after_poison = True
                     break
                 continue
@@ -1578,8 +1628,9 @@ def run_muscriptor_corpus(
                 if exists and request.resume:
                     prior_row = resume_rows.get(simfile_id) or {}
                     if not _prior_source_matches(prior_row, state.source):
-                        _set_failed(
+                        _set_resume_rejection_failed(
                             item,
+                            prior_row,
                             "prediction_artifact_invalid",
                             "source evidence does not match persisted run evidence",
                         )
@@ -1588,8 +1639,9 @@ def run_muscriptor_corpus(
                         prior_row.get("input_audio_sha256", audio.input_audio_sha256)
                         != audio.input_audio_sha256
                     ):
-                        _set_failed(
+                        _set_resume_rejection_failed(
                             item,
+                            prior_row,
                             "prediction_artifact_invalid",
                             "canonical input does not match persisted run evidence",
                         )
@@ -1600,8 +1652,9 @@ def run_muscriptor_corpus(
                     if content is None:
                         # Preserve prior publication evidence, but fail closed when the bytes
                         # cannot be verified.
-                        _set_failed(
+                        _set_resume_rejection_failed(
                             item,
+                            prior_row,
                             "prediction_publish_failed"
                             if publication_failed
                             else "prediction_artifact_invalid",
@@ -1611,8 +1664,9 @@ def run_muscriptor_corpus(
                     try:
                         artifact = read_prediction_artifact(content)
                     except (PredictionArtifactError, StrictJsonError, TypeError, ValueError):
-                        _set_failed(
+                        _set_resume_rejection_failed(
                             item,
+                            prior_row,
                             "prediction_artifact_invalid",
                             "prediction artifact is invalid",
                         )
@@ -1627,8 +1681,9 @@ def run_muscriptor_corpus(
                             expected_input_view_id=MUSCRIPTOR_FULL_MIX_INPUT_VIEW_ID,
                         )
                     ):
-                        _set_failed(
+                        _set_resume_rejection_failed(
                             item,
+                            prior_row,
                             "prediction_artifact_invalid",
                             "prediction artifact does not match persisted run evidence",
                         )
@@ -1641,8 +1696,9 @@ def run_muscriptor_corpus(
                         descriptor=backend_descriptor,
                         prediction_map_version=MUSCRIPTOR_PREDICTION_MAP_ID,
                     ):
-                        _set_failed(
+                        _set_resume_rejection_failed(
                             item,
+                            prior_row,
                             "prediction_artifact_invalid",
                             "prediction artifact identity mismatch",
                         )
@@ -1720,12 +1776,13 @@ def run_muscriptor_corpus(
                         "MuScriptor prediction mapping failed", code="worker_response_invalid"
                     ) from error
                 try:
-                    rendered_prediction = render_prediction_artifact(mapped)
-                    item["prediction_artifact_sha256"] = sha256_hex(rendered_prediction)
                     published: PublishedArtifact = publish_prediction_artifact(
                         prediction_target, mapped
                     )
                 except (OSError, PredictionArtifactError) as error:
+                    linked_sha256 = _linked_prediction_artifact_sha256(prediction_target, mapped)
+                    if linked_sha256 is not None:
+                        item["prediction_artifact_sha256"] = linked_sha256
                     _set_failed(item, "prediction_publish_failed", error)
                     environment_error = _publish_environment_error(error)
                     if environment_error is not None:
@@ -1755,15 +1812,27 @@ def run_muscriptor_corpus(
                     stop_after_poison = disposition == "poison"
             except (OSError, RuntimeError, TypeError, ValueError) as error:
                 _set_failed(item, "prediction_artifact_invalid", error)
-            except Exception:  # pylint: disable=broad-exception-caught
+            except Exception as error:  # pylint: disable=broad-exception-caught
                 fatal_run_error = True
+                if fatal_reason is None:
+                    fatal_reason = f"unexpected_error: {_bounded_error(error)}"
                 stop_after_poison = True
             finally:
                 _remove_temporary_input(canonical_path, input_root)
                 try:
                     _write_snapshot_checkpoint(run_path, header, (s.snapshot for s in states))
-                except (OSError, RuntimeError, TypeError, ValueError, StrictJsonError):
+                except (
+                    OSError,
+                    RuntimeError,
+                    TypeError,
+                    ValueError,
+                    StrictJsonError,
+                ) as checkpoint_error:
                     fatal_run_error = True
+                    if fatal_reason is None:
+                        fatal_reason = (
+                            f"checkpoint_write_failed: {_bounded_error(checkpoint_error)}"
+                        )
                     stop_after_poison = True
 
             if stop_after_poison:
@@ -1832,7 +1901,11 @@ def run_muscriptor_corpus(
             device_peak_memory_bytes=device_peak_memory,
             fatal_reason=fatal_reason,
         )
-    except (OSError, RuntimeError, TypeError, ValueError, StrictJsonError):
+    except (OSError, RuntimeError, TypeError, ValueError, StrictJsonError) as checkpoint_error:
+        if fatal_reason is None:
+            fatal_reason = f"checkpoint_write_failed: {_bounded_error(checkpoint_error)}"
+        if interrupted_error is not None:
+            raise interrupted_error from checkpoint_error
         return _fatal_outcome(
             fatal_reason=fatal_reason,
             run_id=run_id,
@@ -1840,6 +1913,8 @@ def run_muscriptor_corpus(
         )
 
     if fatal_backend_error:
+        if interrupted_error is not None:
+            raise interrupted_error
         return _fatal_outcome(
             fatal_reason=fatal_reason,
             run_id=run_id,
@@ -1850,8 +1925,16 @@ def run_muscriptor_corpus(
         final_snapshot = parse_muscriptor_corpus_run(
             read_regular_file_no_follow(run_path), expected_run_id=run_id
         )
-    except (OSError, StrictJsonError, ValueError):
-        return _fatal_outcome()
+    except (OSError, StrictJsonError, ValueError) as reload_error:
+        if fatal_reason is None:
+            fatal_reason = f"checkpoint_reload_failed: {_bounded_error(reload_error)}"
+        if interrupted_error is not None:
+            raise interrupted_error from reload_error
+        return _fatal_outcome(
+            fatal_reason=fatal_reason,
+            run_id=run_id,
+            run_path=run_path,
+        )
     try:
         outcome = _finalize_scoring_and_outcome(
             final_snapshot,
@@ -1875,6 +1958,8 @@ def run_muscriptor_corpus(
             fatal_reason=fatal_reason,
         )
     except Exception as error:  # pylint: disable=broad-exception-caught
+        if fatal_reason is None:
+            fatal_reason = f"scoring_failed: {_bounded_error(error)}"
         if interrupted_error is not None:
             raise interrupted_error from error
         return _fatal_outcome(

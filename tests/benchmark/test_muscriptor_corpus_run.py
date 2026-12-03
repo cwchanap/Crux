@@ -449,12 +449,16 @@ def test_resume_rejects_edited_input_evidence_without_constructing_backend(
     )
     assert first.exit_code == 0
     assert first.run_path is not None
+    first_rows = {
+        row["simfile_id"]: row
+        for row in parse_muscriptor_corpus_run(first.run_path.read_bytes())["items"]
+    }
     original = {
-        row["simfile_id"]: (
+        simfile_id: (
             tmp_path / "output" / row["prediction_path"],
             (tmp_path / "output" / row["prediction_path"]).read_bytes(),
         )
-        for row in parse_muscriptor_corpus_run(first.run_path.read_bytes())["items"]
+        for simfile_id, row in first_rows.items()
     }
 
     # Replace the materializer with a valid domain value carrying a changed input hash.
@@ -495,9 +499,31 @@ def test_resume_rejects_edited_input_evidence_without_constructing_backend(
     assert resumed.run_path is not None
     rows = parse_muscriptor_corpus_run(resumed.run_path.read_bytes())["items"]
     assert all(row["runner_failure_code"] == "prediction_artifact_invalid" for row in rows)
-    assert all(row["input_audio_sha256"] == SHA_C for row in rows)
+    for row in rows:
+        prior_row = first_rows[row["simfile_id"]]
+        for field in (
+            "source_audio_id",
+            "source_audio_sha256",
+            "source_duration_sec",
+            "input_audio_sha256",
+            "prediction_path",
+            "prediction_artifact_sha256",
+        ):
+            assert row[field] == prior_row[field]
     for path, content in original.values():
         assert path.read_bytes() == content
+
+    repeated = run_muscriptor_corpus(
+        _request(tmp_path, resume=True),
+        backend_factory=should_not_construct,
+        perf_counter=lambda: 0.0,
+        clock=lambda: datetime(2026, 8, 14, tzinfo=timezone.utc),
+    )
+    assert repeated.exit_code == 1
+    assert factory_calls == []
+    repeated_rows = parse_muscriptor_corpus_run(repeated.run_path.read_bytes())["items"]
+    assert all(row["runner_failure_code"] == "prediction_artifact_invalid" for row in repeated_rows)
+    assert all(row["input_audio_sha256"] == SHA_B for row in repeated_rows)
 
 
 def test_backend_error_policy_keeps_item_local_and_poison_paths_closed() -> None:
