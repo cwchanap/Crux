@@ -41,6 +41,7 @@ OAF_DESCRIPTOR_IDENTITIES = {
 }
 MUSCRIPTOR_BACKEND_ID = "muscriptor-v0.3.0-drums-v1"
 MUSCRIPTOR_DESCRIPTOR_SCHEMA = "crux.transcription-backend-descriptor/v2"
+MUSCRIPTOR_PREDICTION_SCHEMA = "crux.drum-prediction-events/v3"
 MUSCRIPTOR_MODEL_ID_RE = re.compile(r"muscriptor-(medium|small)-[0-9a-f]{12}-[0-9a-f]{12}\Z")
 MUSCRIPTOR_DESCRIPTOR_KEYS = frozenset(OAF_DESCRIPTOR_KEYS)
 MUSCRIPTOR_DESCRIPTOR_IDENTITIES = {
@@ -188,6 +189,12 @@ def normalize_known_backend_descriptor(value: Mapping[str, object]) -> dict[str,
             raise StrictJsonError(f"descriptor {field} must be a nonempty string")
         descriptor[field] = field_value
     for field, expected in expected_identities.items():
+        if (
+            backend_id == MUSCRIPTOR_BACKEND_ID
+            and field == "prediction_schema"
+            and descriptor[field] == MUSCRIPTOR_PREDICTION_SCHEMA
+        ):
+            continue
         if descriptor[field] != expected:
             raise StrictJsonError(f"descriptor {field} does not match frozen identity")
     for field, pattern in pattern_fields.items():

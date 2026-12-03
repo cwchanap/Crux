@@ -17,6 +17,7 @@ from src.benchmark.prediction_artifact import (
     prediction_path,
     read_prediction_artifact,
     render_prediction_artifact,
+    validate_schema_golden,
 )
 
 MUSCRIPTOR_BACKEND_ID = "muscriptor-v0.3.0-drums-v1"
@@ -28,7 +29,7 @@ IDM_DESCRIPTOR_SCHEMA = "crux.transcription-backend-descriptor/v2"
 IDM_PREDICTION_MAP_ID = "crux.prediction-map/idm-44-train-kits-v1"
 
 
-def _muscriptor_descriptor():
+def _muscriptor_descriptor(prediction_schema: str = "crux.drum-prediction-events/v2"):
     assert backend_identity.MUSCRIPTOR_BACKEND_ID == MUSCRIPTOR_BACKEND_ID
     assert backend_identity.MUSCRIPTOR_DESCRIPTOR_SCHEMA == MUSCRIPTOR_DESCRIPTOR_SCHEMA
     payload = {
@@ -38,7 +39,7 @@ def _muscriptor_descriptor():
         "model_id": "muscriptor-medium-0123456789ab-fedcba987654",
         "native_metadata_schema_id": "muscriptor-note-start-metadata-v1",
         "native_output_space_id": "muscriptor-drums-midi128-v1",
-        "prediction_schema": "crux.drum-prediction-events/v2",
+        "prediction_schema": prediction_schema,
         "training_data_map_id": "muscriptor-training-data-v0.3.0",
         "upstream_source_commit": "d73147e75e5b9b0c0a79ebe154587db4fd603e0c",
     }
@@ -57,7 +58,11 @@ def _muscriptor_native_event() -> NativeEvent:
     )
 
 
-def _muscriptor_prediction(native: NativeEvent | None = None) -> MappedPrediction:
+def _muscriptor_prediction(
+    native: NativeEvent | None = None,
+    *,
+    schema: str = "crux.drum-prediction-events/v2",
+) -> MappedPrediction:
     return MappedPrediction(
         audio=CanonicalAudio(
             path=Path(),
@@ -71,7 +76,7 @@ def _muscriptor_prediction(native: NativeEvent | None = None) -> MappedPredictio
             sample_width_bytes=2,
             audio_frame_count=1,
         ),
-        descriptor=_muscriptor_descriptor(),
+        descriptor=_muscriptor_descriptor(schema),
         events=(
             MappedPredictionEvent(
                 native=_muscriptor_native_event() if native is None else native,
@@ -163,6 +168,41 @@ def test_muscriptor_prediction_round_trip_is_byte_identical() -> None:
     round_tripped = read_prediction_artifact(content)
 
     assert render_prediction_artifact(round_tripped.prediction) == content
+
+
+def test_muscriptor_v3_preserves_repeated_records_in_canonical_order() -> None:
+    schema = "crux.drum-prediction-events/v3"
+    prediction = _muscriptor_prediction(schema=schema)
+    (hit,) = prediction.events
+    later = replace(hit, native=replace(hit.native, time_sec=1.5))
+
+    content = render_prediction_artifact(replace(prediction, events=(hit, later, hit)))
+    artifact = read_prediction_artifact(content)
+
+    assert artifact.event_count == 3
+    assert artifact.prediction.events == (hit, hit, later)
+    assert render_prediction_artifact(replace(prediction, events=(later, hit, hit))) == content
+    assert render_prediction_artifact(artifact.prediction) == content
+    validate_schema_golden(schema, content)
+    with pytest.raises(ValueError, match="does not match requested schema"):
+        validate_schema_golden("crux.drum-prediction-events/v2", content)
+
+
+def test_muscriptor_v3_rejects_repeated_native_keys_with_conflicting_mappings() -> None:
+    prediction = _muscriptor_prediction(schema="crux.drum-prediction-events/v3")
+    (hit,) = prediction.events
+    conflict = replace(hit, canonical_class="kick", common_class="kick")
+
+    with pytest.raises(PredictionArtifactError, match="duplicate_native_event"):
+        render_prediction_artifact(replace(prediction, events=(hit, conflict)))
+
+
+def test_muscriptor_v2_still_rejects_duplicate_native_events() -> None:
+    prediction = _muscriptor_prediction()
+    (hit,) = prediction.events
+
+    with pytest.raises(PredictionArtifactError, match="duplicate_native_event"):
+        render_prediction_artifact(replace(prediction, events=(hit, hit)))
 
 
 def test_idm_prediction_round_trip_preserves_peak_metadata() -> None:

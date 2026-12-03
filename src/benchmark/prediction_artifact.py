@@ -21,6 +21,7 @@ from src.benchmark.backend_identity import (
     IDM_BACKEND_ID,
     IDM_NATIVE_METADATA_SCHEMA_ID,
     MUSCRIPTOR_BACKEND_ID,
+    MUSCRIPTOR_PREDICTION_SCHEMA,
     OAF_BACKEND_ID,
     OAF_TF215_BACKEND_ID,
     BackendDescriptor,
@@ -112,7 +113,7 @@ def prediction_path(
     backend_descriptor_sha256: str,
     inference_config_sha256: str,
 ) -> Path:
-    """Return the source-keyed immutable prediction-v2 location."""
+    """Return the source-keyed immutable prediction location."""
     if not isinstance(output_dir, Path):
         raise TypeError("output_dir must be a Path")
     if isinstance(simfile_id, bool) or not isinstance(simfile_id, int) or simfile_id <= 0:
@@ -187,7 +188,12 @@ def render_prediction_artifact(prediction: MappedPrediction) -> bytes:
             key=lambda event: event.sort_key,
         )
         for first, second in zip(events, events[1:], strict=False):
-            if first.sort_key == second.sort_key:
+            if first.sort_key != second.sort_key:
+                continue
+            # Identical normalized records give the same bytes in any emission order.
+            if header["schema"] != MUSCRIPTOR_PREDICTION_SCHEMA or _event_record(
+                first, 0
+            ) != _event_record(second, 0):
                 raise PredictionArtifactError("duplicate_native_event")
         prefix = canonical_json_bytes(header, trailing_newline=True)
         for index, event in enumerate(events):
@@ -214,9 +220,11 @@ def read_prediction_artifact(content: bytes) -> PredictionArtifact:
 
 
 def validate_schema_golden(schema: str, content: bytes) -> None:
-    if schema != PREDICTION_SCHEMA:
+    if schema not in {PREDICTION_SCHEMA, MUSCRIPTOR_PREDICTION_SCHEMA}:
         raise ValueError("unsupported schema golden")
-    read_prediction_artifact(content)
+    artifact = read_prediction_artifact(content)
+    if artifact.prediction.descriptor.payload["prediction_schema"] != schema:
+        raise PredictionArtifactError("prediction schema golden does not match requested schema")
 
 
 def publish_prediction_artifact(
@@ -375,8 +383,6 @@ def _build_header(prediction: MappedPrediction) -> dict[str, JsonValue]:
         normalize_known_backend_descriptor(descriptor_payload)
     except StrictJsonError as error:
         raise PredictionArtifactError(str(error)) from None
-    if descriptor_payload["prediction_schema"] != PREDICTION_SCHEMA:
-        raise PredictionArtifactError(f"prediction_schema must be {PREDICTION_SCHEMA}")
     metadata_schema = descriptor_payload["native_metadata_schema_id"]
     if metadata_schema not in NATIVE_METADATA_SCHEMAS:
         raise PredictionArtifactError("unknown native_metadata_schema_id")
@@ -411,7 +417,7 @@ def _build_header(prediction: MappedPrediction) -> dict[str, JsonValue]:
         "record_type": "header",
         "sample_rate": audio.sample_rate,
         "sample_width_bytes": audio.sample_width_bytes,
-        "schema": PREDICTION_SCHEMA,
+        "schema": descriptor_payload["prediction_schema"],
         "source_audio_id": audio.source_audio_id,
         "source_audio_sha256": audio.source_audio_sha256,
         "training_data_map_id": descriptor_payload["training_data_map_id"],
@@ -578,7 +584,7 @@ def _prediction_from_records(
 
 
 def _validate_header(header: dict[str, JsonValue]) -> None:
-    if header["schema"] != PREDICTION_SCHEMA or header["artifact_role"] != "native":
+    if header["artifact_role"] != "native":
         raise PredictionArtifactError("prediction header identity is invalid")
     for field in (
         "architecture_id",
@@ -609,6 +615,8 @@ def _validate_header(header: dict[str, JsonValue]) -> None:
         normalize_known_backend_descriptor(descriptor)
     except StrictJsonError as error:
         raise PredictionArtifactError(str(error)) from None
+    if header["schema"] != descriptor["prediction_schema"]:
+        raise PredictionArtifactError("prediction header identity is invalid")
     for field in (
         "architecture_id",
         "model_id",

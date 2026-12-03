@@ -56,7 +56,11 @@ from src.benchmark.muscriptor_corpus_run import (
     run_muscriptor_corpus,
     write_muscriptor_corpus_run,
 )
-from src.benchmark.prediction_artifact import prediction_artifact_matches_audio
+from src.benchmark.prediction_artifact import (
+    prediction_artifact_matches_audio,
+    read_prediction_artifact,
+)
+from src.benchmark.reports import load_published_cohort_reports
 from src.benchmark.taxonomy import (
     DTX_LANE_MAP_VERSION,
     TAXONOMY_VERSION,
@@ -1286,6 +1290,56 @@ def test_run_resume_succeeds_when_evidence_matches(
     assert resumed.exit_code == 0
     rows = parse_muscriptor_corpus_run(resumed.run_path.read_bytes())["items"]
     assert all(row["execution_disposition"] == "resumed" for row in rows)
+
+
+def test_run_publishes_scores_and_resumes_repeated_native_hits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, descriptor, _, _ = _install_seams(monkeypatch, tmp_path)
+    request = replace(_request(tmp_path), include_simfile_ids=(10,))
+
+    class RepeatedHitBackend:
+        def descriptor(self) -> BackendDescriptor:
+            return descriptor
+
+        def transcribe(self, audio: CanonicalAudio) -> NativePrediction:
+            prediction = _prediction(audio, descriptor)
+            return replace(prediction, events=prediction.events * 2)
+
+        def close(self) -> None:
+            return None
+
+    first = run_muscriptor_corpus(request, backend_factory=lambda **_: RepeatedHitBackend())
+    assert first.exit_code == 0
+    assert first.run_path is not None
+    assert first.reports_path is not None
+    first_snapshot = parse_muscriptor_corpus_run(first.run_path.read_bytes())
+    (first_row,) = first_snapshot["items"]
+    assert first_row["execution_disposition"] == "inferred"
+    artifact_path = request.output_dir / first_row["prediction_path"]
+    original = artifact_path.read_bytes()
+    artifact = read_prediction_artifact(original)
+    assert artifact.event_count == 2
+    assert artifact.prediction.descriptor.payload["prediction_schema"] == (
+        "crux.drum-prediction-events/v3"
+    )
+
+    report = load_published_cohort_reports(first.reports_path)
+    (score,) = (row for row in report.songs if row.mode == "raw" and row.tolerance_ms == 50)
+    assert (score.true_positives, score.false_positives, score.false_negatives) == (1, 1, 0)
+
+    def no_backend(**_: object):
+        raise AssertionError("matching predictions must be resumed without inference")
+
+    resumed = run_muscriptor_corpus(replace(request, resume=True), backend_factory=no_backend)
+    assert resumed.exit_code == 0
+    assert resumed.run_path == first.run_path
+    resumed_snapshot = parse_muscriptor_corpus_run(resumed.run_path.read_bytes())
+    (resumed_row,) = resumed_snapshot["items"]
+    assert resumed_row["execution_disposition"] == "resumed"
+    assert resumed_row["prediction_path"] == first_row["prediction_path"]
+    assert resumed_row["prediction_artifact_sha256"] == first_row["prediction_artifact_sha256"]
+    assert artifact_path.read_bytes() == original
 
 
 def test_run_resume_fatal_when_prior_snapshot_header_mismatch(
