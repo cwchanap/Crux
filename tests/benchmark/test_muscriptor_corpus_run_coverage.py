@@ -1348,7 +1348,7 @@ def test_run_publishes_scores_and_resumes_repeated_native_hits(
     assert artifact_path.read_bytes() == original
 
 
-def test_run_resume_requires_fresh_invocation_after_v2_upgrade(
+def test_run_resume_starts_fresh_v3_run_after_v2_upgrade(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _, descriptor, resolve_calls, _ = _install_seams(monkeypatch, tmp_path)
@@ -1372,29 +1372,24 @@ def test_run_resume_requires_fresh_invocation_after_v2_upgrade(
     }
     resolve_calls.clear()
 
-    halted = run_muscriptor_corpus(
+    migrated = run_muscriptor_corpus(
         replace(request, resume=True),
         backend_factory=lambda **_: _healthy_backend(descriptor),
     )
-    assert halted.exit_code == 2
-    assert halted.fatal_reason is not None
-    assert all(term in halted.fatal_reason for term in ("v2", "v3", "--resume"))
-    assert not resolve_calls
-    assert old_files == {
-        path: path.read_bytes() for path in request.output_dir.rglob("*") if path.is_file()
-    }
-
-    fresh = run_muscriptor_corpus(request, backend_factory=lambda **_: _healthy_backend(descriptor))
-    assert fresh.exit_code == 0
-    assert fresh.run_path is not None and fresh.run_path != old.run_path
+    assert migrated.exit_code == 0
+    assert migrated.run_path is not None and migrated.run_path != old.run_path
+    assert resolve_calls
+    (migrated_row,) = parse_muscriptor_corpus_run(migrated.run_path.read_bytes())["items"]
+    assert migrated_row["execution_disposition"] == "inferred"
+    assert all(path.read_bytes() == content for path, content in old_files.items())
 
     def no_backend(**_: object):
         pytest.fail("matching v3 predictions must be resumed without inference")
 
     resumed = run_muscriptor_corpus(replace(request, resume=True), backend_factory=no_backend)
     assert resumed.exit_code == 0
-    assert resumed.run_path == fresh.run_path
-    (row,) = parse_muscriptor_corpus_run(fresh.run_path.read_bytes())["items"]
+    assert resumed.run_path == migrated.run_path
+    (row,) = parse_muscriptor_corpus_run(migrated.run_path.read_bytes())["items"]
     assert row["execution_disposition"] == "resumed"
 
     unrelated = run_muscriptor_corpus(
@@ -1455,10 +1450,10 @@ def test_run_resume_recovers_valid_artifact_after_publication_error(
     assert failed_row["runner_failure_code"] == "prediction_publish_failed"
     assert failed_row["input_audio_sha256"] == SHA_B
     assert "prediction_path" not in failed_row
-    assert "prediction_artifact_sha256" not in failed_row
     (artifact_path,) = written_paths
     content = artifact_path.read_bytes()
     artifact = read_prediction_artifact(content)
+    assert failed_row["prediction_artifact_sha256"] == artifact.artifact_sha256
 
     if not input_matches:
         failed_row["input_audio_sha256"] = SHA_C
@@ -1489,7 +1484,42 @@ def test_run_resume_recovers_valid_artifact_after_publication_error(
     else:
         assert resumed.exit_code == 1
         assert resumed_row["runner_failure_code"] == "prediction_artifact_invalid"
-        assert "prediction_artifact_sha256" not in resumed_row
+        assert resumed_row["prediction_artifact_sha256"] == artifact.artifact_sha256
+
+
+def test_run_resume_rejects_changed_artifact_after_publication_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, descriptor, _, _ = _install_seams(monkeypatch, tmp_path)
+    request = replace(_request(tmp_path), include_simfile_ids=(10,))
+    written_paths: list[Path] = []
+
+    def fail_readback(path: Path) -> bytes:
+        written_paths.append(path)
+        raise ArtifactPublicationError("publication failed after the artifact was linked")
+
+    with monkeypatch.context() as failed_publication:
+        failed_publication.setattr(prediction_module, "read_regular_file_no_follow", fail_readback)
+        failed = run_muscriptor_corpus(
+            request, backend_factory=lambda **_: _healthy_backend(descriptor)
+        )
+    assert failed.exit_code == 1
+    assert failed.run_path is not None
+    (artifact_path,) = written_paths
+    original = read_prediction_artifact(artifact_path.read_bytes())
+    changed_content = render_prediction_artifact(replace(original.prediction, events=()))
+    assert changed_content != original.content
+    artifact_path.write_bytes(changed_content)
+
+    def no_backend(**_: object):
+        pytest.fail("a publish-failed row must not adopt different artifact bytes")
+
+    resumed = run_muscriptor_corpus(replace(request, resume=True), backend_factory=no_backend)
+    assert resumed.exit_code == 1
+    assert resumed.run_path == failed.run_path
+    (resumed_row,) = parse_muscriptor_corpus_run(resumed.run_path.read_bytes())["items"]
+    assert resumed_row["runner_failure_code"] == "prediction_artifact_invalid"
+    assert artifact_path.read_bytes() == changed_content
 
 
 def test_run_resume_keeps_rejecting_artifact_with_changed_digest(
@@ -1534,6 +1564,87 @@ def test_run_resume_keeps_rejecting_artifact_with_changed_digest(
         (row,) = parse_muscriptor_corpus_run(first.run_path.read_bytes())["items"]
         assert row["runner_failure_code"] == "prediction_artifact_invalid"
         assert artifact_path.read_bytes() == changed_content
+
+
+def test_run_resume_recovers_prediction_output_conflict_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, descriptor, _, _ = _install_seams(monkeypatch, tmp_path)
+    subset_request = replace(_request(tmp_path), include_simfile_ids=(10,))
+    subset = run_muscriptor_corpus(
+        subset_request, backend_factory=lambda **_: _healthy_backend(descriptor)
+    )
+    assert subset.exit_code == 0
+
+    broad_request = replace(_request(tmp_path), include_simfile_ids=(10, 20))
+    conflicted = run_muscriptor_corpus(
+        broad_request, backend_factory=lambda **_: _healthy_backend(descriptor)
+    )
+    assert conflicted.exit_code == 1
+    assert conflicted.run_path is not None
+    conflicted_rows = {
+        row["simfile_id"]: row
+        for row in parse_muscriptor_corpus_run(conflicted.run_path.read_bytes())["items"]
+    }
+    assert conflicted_rows[10]["runner_failure_code"] == "prediction_output_conflict"
+    assert conflicted_rows[20]["execution_disposition"] == "inferred"
+
+    def no_backend(**_: object):
+        pytest.fail("matching artifacts must be resumed without inference")
+
+    resumed = run_muscriptor_corpus(replace(broad_request, resume=True), backend_factory=no_backend)
+    assert resumed.exit_code == 0
+    assert resumed.run_path == conflicted.run_path
+    resumed_rows = {
+        row["simfile_id"]: row
+        for row in parse_muscriptor_corpus_run(conflicted.run_path.read_bytes())["items"]
+    }
+    assert resumed_rows[10]["execution_disposition"] == "resumed"
+    assert resumed_rows[20]["execution_disposition"] == "resumed"
+
+
+def test_run_resume_recovers_legacy_interrupted_row_without_artifact_digest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, descriptor, _, _ = _install_seams(monkeypatch, tmp_path)
+    request = replace(_request(tmp_path), include_simfile_ids=(10,))
+    first = run_muscriptor_corpus(
+        request,
+        backend_factory=lambda **_: _healthy_backend(descriptor),
+        perf_counter=lambda: 0.0,
+    )
+    assert first.exit_code == 0
+    assert first.run_path is not None
+    first_snapshot = parse_muscriptor_corpus_run(first.run_path.read_bytes())
+    (first_row,) = first_snapshot["items"]
+    artifact_path = request.output_dir / first_row["prediction_path"]
+    original_content = artifact_path.read_bytes()
+
+    interrupted_row = dict(first_row)
+    for field in ("execution_disposition", "prediction_path", "prediction_artifact_sha256"):
+        interrupted_row.pop(field, None)
+    interrupted_snapshot = dict(first_snapshot)
+    interrupted_snapshot["items"] = [interrupted_row]
+    interrupted_snapshot.pop("overall_status", None)
+    interrupted_snapshot.pop("completed_at", None)
+    write_muscriptor_corpus_run(first.run_path, interrupted_snapshot)
+
+    def no_backend(**_: object):
+        pytest.fail("a legacy interrupted row must validate the artifact without inference")
+
+    resumed = run_muscriptor_corpus(
+        replace(request, resume=True),
+        backend_factory=no_backend,
+        perf_counter=lambda: 0.0,
+    )
+    assert resumed.exit_code == 0
+    assert resumed.run_path == first.run_path
+    (resumed_row,) = parse_muscriptor_corpus_run(first.run_path.read_bytes())["items"]
+    assert resumed_row["execution_disposition"] == "resumed"
+    assert resumed_row["prediction_artifact_sha256"] == first_row["prediction_artifact_sha256"]
+    assert resumed_row["wall_time_sec"] == first_row["wall_time_sec"]
+    assert resumed_row["rtf"] == first_row["rtf"]
+    assert artifact_path.read_bytes() == original_content
 
 
 def test_run_resume_fatal_when_prior_snapshot_header_mismatch(

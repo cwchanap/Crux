@@ -949,6 +949,7 @@ def test_run_muscriptor_corpus_builds_frozen_request_and_emits_summary(
         "device_peak_memory_bytes",
         "exit_code",
         "failed_count",
+        "fatal_reason",
         "peak_process_rss_bytes",
         "projected_full_wall_time_sec",
         "quarantined_count",
@@ -961,12 +962,59 @@ def test_run_muscriptor_corpus_builds_frozen_request_and_emits_summary(
     }
     assert summary["status"] == "complete"
     assert summary["exit_code"] == 0
+    assert summary["fatal_reason"] is None
     assert summary["aggregate_rtf"] == 1.234568
     assert summary["projected_full_wall_time_sec"] == 12.345679
     assert summary["peak_process_rss_bytes"] == 123
     assert summary["device_peak_memory_bytes"] is None
     assert summary["run_path"] == str(run_path)
     assert summary["reports_path"] == str(reports_path)
+
+
+def test_run_muscriptor_corpus_summary_includes_fatal_reason(tmp_path: Path, monkeypatch) -> None:
+    import src.benchmark.muscriptor_corpus_run as runner_module
+    from src.benchmark.muscriptor_corpus_run import MuscriptorCorpusRunOutcome
+
+    detail = "worker_start_failed: backend construction failed"
+    monkeypatch.setattr(
+        runner_module,
+        "run_muscriptor_corpus",
+        lambda request: MuscriptorCorpusRunOutcome(
+            overall_status="failed",
+            exit_code=2,
+            run_id=None,
+            run_path=None,
+            reports_path=None,
+            success_count=0,
+            failed_count=0,
+            skipped_count=0,
+            quarantined_count=0,
+            aggregate_rtf=None,
+            projected_full_wall_time_sec=None,
+            fatal_reason=detail,
+        ),
+    )
+    result = CliRunner().invoke(
+        main,
+        [
+            "benchmark",
+            "run-muscriptor-corpus",
+            "--manifest",
+            str(tmp_path / "hpa324.jsonl"),
+            "--timing-manifest",
+            str(tmp_path / "hpa323.jsonl"),
+            "--cache-dir",
+            str(tmp_path / "cache"),
+            "--output-dir",
+            str(tmp_path / "output"),
+        ],
+        catch_exceptions=False,
+    )
+
+    assert result.exit_code == 2
+    summary = json.loads(result.stdout)
+    assert summary["fatal_reason"] == detail
+    assert detail in result.stderr
 
 
 def test_score_muscriptor_reviewed_subset_command_builds_request_and_emits_summary(
