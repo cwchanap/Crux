@@ -1566,6 +1566,29 @@ def test_run_resume_keeps_rejecting_artifact_with_changed_digest(
         assert artifact_path.read_bytes() == changed_content
 
 
+def test_run_resume_rejects_malformed_prediction_artifact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, descriptor, _, _ = _install_seams(monkeypatch, tmp_path)
+    request = replace(_request(tmp_path), include_simfile_ids=(10,))
+    first = run_muscriptor_corpus(request, backend_factory=lambda **_: _healthy_backend(descriptor))
+    assert first.exit_code == 0
+    assert first.run_path is not None
+    (first_row,) = parse_muscriptor_corpus_run(first.run_path.read_bytes())["items"]
+    artifact_path = request.output_dir / first_row["prediction_path"]
+    artifact_path.write_bytes(b"{}\n")
+
+    def no_backend(**_: object):
+        pytest.fail("a malformed artifact must be rejected without inference")
+
+    resumed = run_muscriptor_corpus(replace(request, resume=True), backend_factory=no_backend)
+    assert resumed.exit_code == 1
+    assert resumed.run_path == first.run_path
+    (row,) = parse_muscriptor_corpus_run(first.run_path.read_bytes())["items"]
+    assert row["runner_failure_code"] == "prediction_artifact_invalid"
+    assert row["failure_detail"] == "prediction artifact is invalid"
+
+
 def test_run_resume_recovers_prediction_output_conflict_rows(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
