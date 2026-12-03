@@ -1405,18 +1405,34 @@ def test_run_resume_requires_fresh_invocation_after_v2_upgrade(
     assert all(path.read_bytes() == content for path, content in old_files.items())
 
 
+def _make_artifact_temporarily_unreadable(
+    monkeypatch: pytest.MonkeyPatch, artifact_path: Path
+) -> None:
+    read_file = run_module.read_regular_file_no_follow
+
+    def fail_artifact_read(path: Path) -> bytes:
+        if path == artifact_path:
+            raise OSError("prediction artifact is temporarily unreadable")
+        return read_file(path)
+
+    monkeypatch.setattr(run_module, "read_regular_file_no_follow", fail_artifact_read)
+
+
 @pytest.mark.parametrize(
-    ("publication_error", "input_matches"),
+    ("publication_error", "resume_read_error", "input_matches"),
     [
-        pytest.param(ArtifactPublicationError, True, id="publication-error"),
-        pytest.param(OSError, True, id="readback-error"),
-        pytest.param(ArtifactPublicationError, False, id="different-input"),
+        pytest.param(ArtifactPublicationError, False, True, id="publication-error"),
+        pytest.param(OSError, False, True, id="readback-error"),
+        pytest.param(OSError, True, True, id="transient-resume-read-error"),
+        pytest.param(ArtifactPublicationError, False, False, id="different-input"),
+        pytest.param(OSError, True, False, id="transient-read-error-with-different-input"),
     ],
 )
 def test_run_resume_recovers_valid_artifact_after_publication_error(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     publication_error: type[OSError],
+    resume_read_error: bool,
     input_matches: bool,
 ) -> None:
     _, descriptor, _, _ = _install_seams(monkeypatch, tmp_path)
@@ -1451,6 +1467,16 @@ def test_run_resume_recovers_valid_artifact_after_publication_error(
     def no_backend(**_: object):
         pytest.fail("a saved artifact must be validated without inference")
 
+    if resume_read_error:
+        with monkeypatch.context() as failed_read:
+            _make_artifact_temporarily_unreadable(failed_read, artifact_path)
+            unreadable = run_muscriptor_corpus(
+                replace(request, resume=True), backend_factory=no_backend
+            )
+        assert unreadable.exit_code == 1
+        assert unreadable.run_path == failed.run_path
+        assert artifact_path.read_bytes() == content
+
     resumed = run_muscriptor_corpus(replace(request, resume=True), backend_factory=no_backend)
     assert resumed.run_path == failed.run_path
     (resumed_row,) = parse_muscriptor_corpus_run(resumed.run_path.read_bytes())["items"]
@@ -1479,13 +1505,30 @@ def test_run_resume_keeps_rejecting_artifact_with_changed_digest(
     original = read_prediction_artifact(artifact_path.read_bytes())
     changed_content = render_prediction_artifact(replace(original.prediction, events=()))
     assert changed_content != original.content
-    artifact_path.write_bytes(changed_content)
 
     def no_backend(**_: object):
-        pytest.fail("resume must reject changed bytes before inference")
+        pytest.fail("resuming a recorded artifact must not call the backend")
 
+    resume_request = replace(request, resume=True)
+    with monkeypatch.context() as failed_read:
+        _make_artifact_temporarily_unreadable(failed_read, artifact_path)
+        unreadable = run_muscriptor_corpus(resume_request, backend_factory=no_backend)
+    assert unreadable.exit_code == 1
+    (unreadable_row,) = parse_muscriptor_corpus_run(first.run_path.read_bytes())["items"]
+    assert unreadable_row["runner_failure_code"] == "prediction_artifact_invalid"
+    for field in ("prediction_path", "prediction_artifact_sha256", "wall_time_sec", "rtf"):
+        assert unreadable_row[field] == first_row[field]
+
+    recovered = run_muscriptor_corpus(resume_request, backend_factory=no_backend)
+    assert recovered.exit_code == 0
+    (recovered_row,) = parse_muscriptor_corpus_run(first.run_path.read_bytes())["items"]
+    assert recovered_row["execution_disposition"] == "resumed"
+    assert recovered_row["prediction_artifact_sha256"] == original.artifact_sha256
+    assert artifact_path.read_bytes() == original.content
+
+    artifact_path.write_bytes(changed_content)
     for _ in range(2):
-        resumed = run_muscriptor_corpus(replace(request, resume=True), backend_factory=no_backend)
+        resumed = run_muscriptor_corpus(resume_request, backend_factory=no_backend)
         assert resumed.exit_code == 1
         assert resumed.run_path == first.run_path
         (row,) = parse_muscriptor_corpus_run(first.run_path.read_bytes())["items"]
