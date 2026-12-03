@@ -36,7 +36,20 @@ MuScriptor had more chart matches and fewer false positives and false negatives 
 
 RTF is measured inference seconds per second of source audio. The frozen OaF run measured 0.076054 over 49,478.607 seconds of source audio on its original execution host. Successful MuScriptor inference measured 0.305005 over 45,366.377 seconds of source audio on a Tesla T4 with CUDA float32. The first MuScriptor run took 16,031.676 seconds end to end and reached 2,456,909,824 bytes of peak PyTorch CUDA allocation. The retry took another 2,120.301 seconds, including 1,041.092 seconds of fresh inference. The RTF values describe their respective hosts and populations. MuScriptor code is MIT licensed and the pinned medium weights are CC BY-NC 4.0.
 
-**Recommendation.** Use MuScriptor medium as the next noncommercial research baseline for full-mix chart agreement, with duplicate-event handling as the first coverage investigation.
+**Recommendation.** Use MuScriptor medium with v3 prediction artifacts as the next noncommercial research baseline for full-mix chart agreement.
+
+## Duplicate-event follow-up
+
+A targeted rerun on a Tesla T4 published v3 predictions for all 11 previously rejected recordings. Run `muscriptor-f5b40d8eae2043f0` executed at `66684107fa7e624750a1b1df84b23d318d532a38` with the locked model and the same source and canonical audio fingerprints. Its 38,516 native hits included 56 duplicate groups with 62 additional occurrences. All 11 recordings matched their earlier trace counts and duplicate groups. Version 3 stores each occurrence as a distinct indexed event, so the scorer can count any unmatched copy as a false positive.
+
+Fresh execution took 1,227.992 seconds. Resume took 173.127 seconds, started zero inference backends, and reused all 11 prediction artifacts and six score reports byte-for-byte. The stock comparator paired all 11 recordings with OaF and reported zero input mismatches. The broad and fixed tables above report the original v2 comparison. The v3 checkout reproduced that comparison byte-for-byte.
+
+| Follow-up evidence | SHA-256 |
+| --- | --- |
+| Fresh run snapshot | `936a09e848046795a82f9e9ddcdd61ef422cade8c4fbdd0d3cef5b1212512f48` |
+| Resumed run snapshot | `407e4431e71b64dbf02eb5184e0fd3c9af15df51461a51d99e00a7ac1bbccbaf` |
+| Independent typed verification | `ce610bd922465a6a8a9d81fdc107f8045b3c4b356bfb366eb9939673b2edf1fa` |
+| Paired comparison summary | `47bc6053608f4a8445ab3a9d0592f20394000bdf1d3aff0712d1f5ac50d07faa` |
 
 ## Reproducibility
 
