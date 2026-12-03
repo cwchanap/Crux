@@ -170,6 +170,19 @@ def test_muscriptor_prediction_round_trip_is_byte_identical() -> None:
     assert render_prediction_artifact(round_tripped.prediction) == content
 
 
+def test_prediction_rejects_schema_that_differs_from_backend_descriptor() -> None:
+    content = render_prediction_artifact(_muscriptor_prediction())
+    mismatched = content.replace(
+        b'"schema":"crux.drum-prediction-events/v2"',
+        b'"schema":"crux.drum-prediction-events/v3"',
+        1,
+    )
+    assert mismatched != content
+
+    with pytest.raises(PredictionArtifactError, match="prediction header identity is invalid"):
+        read_prediction_artifact(mismatched)
+
+
 def test_muscriptor_v3_preserves_repeated_records_in_canonical_order() -> None:
     schema = "crux.drum-prediction-events/v3"
     prediction = _muscriptor_prediction(schema=schema)
