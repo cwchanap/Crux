@@ -495,6 +495,7 @@ def test_resume_rejects_edited_input_evidence_without_constructing_backend(
     assert resumed.run_path is not None
     rows = parse_muscriptor_corpus_run(resumed.run_path.read_bytes())["items"]
     assert all(row["runner_failure_code"] == "prediction_artifact_invalid" for row in rows)
+    assert all(row["input_audio_sha256"] == SHA_C for row in rows)
     for path, content in original.values():
         assert path.read_bytes() == content
 
