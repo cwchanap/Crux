@@ -17,7 +17,7 @@ The December 2, 2026 scope decision approves a metrics-only closeout for PR #39.
 
 - [x] Use a MuScriptor v3 prediction artifact to preserve repeated hits as separate indexed records when their normalized event fields are identical. Reject equal native sort keys with conflicting event fields. The v2 reader and writer keep their original validation rules.
 - [x] Bind the artifact version to the backend descriptor. The new descriptor hash gives v3 predictions and runs their own identities. Exercise publication, one-to-one scoring and exact resume in the corpus runner.
-- [ ] Rerun the 11 previously rejected inputs with the same model and audio fingerprints. Verify that the persisted artifacts preserve every native hit and record the targeted validation separately from the original v2 benchmark.
+- [x] Rerun the 11 previously rejected inputs with the same model and audio fingerprints. Run `muscriptor-f5b40d8eae2043f0` published all 11. The typed verification counted 38,516 native hits, 56 duplicate groups and 62 additional occurrences. Resume reused all 11 artifacts and six score reports byte-for-byte and started zero inference backends. The separate v3 comparator paired all 11 inputs with the existing OaF baseline. [Validation evidence](../../benchmark/2026-08-24-drum-transcription-findings.md#duplicate-event-follow-up)
 
 ## Task 0 — Start two independent preflights
 
