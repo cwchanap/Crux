@@ -883,7 +883,7 @@ def run_muscriptor_corpus_command(
             exclude_simfile_ids=exclude_simfile_ids,
             resume=resume,
         )
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as error:
         outcome = MuscriptorCorpusRunOutcome(
             overall_status="failed",
             exit_code=2,
@@ -896,6 +896,7 @@ def run_muscriptor_corpus_command(
             quarantined_count=0,
             aggregate_rtf=None,
             projected_full_wall_time_sec=None,
+            fatal_reason=str(error) or type(error).__name__,
         )
     else:
         outcome = run_muscriptor_corpus(request)

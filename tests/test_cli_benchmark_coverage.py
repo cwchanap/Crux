@@ -45,12 +45,14 @@ def test_run_muscriptor_corpus_overlap_scope_emits_failed_outcome_and_exits_2(
     )
 
     assert result.exit_code == 2
-    summary = json.loads(result.output)
+    summary = json.loads(result.stdout)
     assert summary["status"] == "failed"
     assert summary["exit_code"] == 2
     assert summary["run_id"] is None
     assert summary["run_path"] is None
     assert summary["success_count"] == 0
+    assert summary["fatal_reason"] == "include/exclude scope overlap: [1]"
+    assert "include/exclude scope overlap: [1]" in result.stderr
 
 
 def test_score_muscriptor_reviewed_subset_command_exits_nonzero_on_fatal_outcome(
