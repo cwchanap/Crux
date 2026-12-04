@@ -1460,6 +1460,18 @@ def test_run_resume_preserves_unattempted_artifact_evidence_after_fatal_checkpoi
         for row in parse_muscriptor_corpus_run(first.run_path.read_bytes())["items"]
     }
 
+    def resolve_changed_later_duration(source, *_args, **kwargs):
+        simfile_id = int(source["source_audio_key"].split("/", 1)[0])
+        return ResolvedSourceAudio(
+            path=tmp_path / f"{simfile_id}.wav",
+            source_audio_id=source["source_audio_key"],
+            source_audio_sha256=SHA_A,
+            duration_sec=2.0 if simfile_id == 20 else 1.0,
+            content=b"source bytes" if kwargs["load_body"] else None,
+        )
+
+    monkeypatch.setattr(run_module, "resolve_source_audio", resolve_changed_later_duration)
+
     real_checkpoint = run_module._write_snapshot_checkpoint
     checkpoint_calls = 0
 
@@ -1500,8 +1512,9 @@ def test_run_resume_preserves_unattempted_artifact_evidence_after_fatal_checkpoi
         "wall_time_sec",
         "rtf",
     )
+    assert rows[20]["runner_failure_code"] == "prediction_artifact_invalid"
+    assert rows[30]["runner_failure_code"] == "worker_protocol_failed"
     for simfile_id in (20, 30):
-        assert rows[simfile_id]["runner_failure_code"] == "worker_protocol_failed"
         for field in evidence_fields:
             assert rows[simfile_id][field] == prior_rows[simfile_id][field]
 
@@ -1511,12 +1524,16 @@ def test_run_resume_preserves_unattempted_artifact_evidence_after_fatal_checkpoi
         perf_counter=lambda: 0.0,
         clock=lambda: datetime(2026, 8, 14, tzinfo=timezone.utc),
     )
-    assert followup.exit_code == 0
+    assert followup.exit_code == 1
     rows = {
         row["simfile_id"]: row
         for row in parse_muscriptor_corpus_run(first.run_path.read_bytes())["items"]
     }
-    assert all(row["execution_disposition"] == "resumed" for row in rows.values())
+    assert rows[10]["execution_disposition"] == "resumed"
+    assert rows[20]["runner_failure_code"] == "prediction_artifact_invalid"
+    assert rows[30]["execution_disposition"] == "resumed"
+    for field in evidence_fields:
+        assert rows[20][field] == prior_rows[20][field]
 
 
 def test_run_publish_failure_before_link_does_not_record_phantom_digest(

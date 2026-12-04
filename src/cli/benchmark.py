@@ -853,7 +853,10 @@ def run_oaf_corpus_command(
 @click.option(
     "--resume",
     is_flag=True,
-    help="Reuse compatible prediction artifacts in the output directory.",
+    help=(
+        "Reuse compatible prediction artifacts; infer rows without them, "
+        "including after a schema change."
+    ),
 )
 @click.pass_context
 def run_muscriptor_corpus_command(

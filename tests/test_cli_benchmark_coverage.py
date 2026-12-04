@@ -14,6 +14,17 @@ from src.benchmark.reviewed_subset import ScoreReviewedSubsetOutcome
 from src.cli.main import main
 
 
+def test_run_muscriptor_corpus_help_explains_missing_compatible_artifacts() -> None:
+    result = CliRunner().invoke(main, ["benchmark", "run-muscriptor-corpus", "--help"])
+
+    assert result.exit_code == 0
+    help_output = " ".join(result.output.split())
+    assert (
+        "Reuse compatible prediction artifacts; infer rows without them, "
+        "including after a schema change."
+    ) in help_output
+
+
 def test_run_muscriptor_corpus_overlap_scope_emits_failed_outcome_and_exits_2(
     tmp_path: Path,
 ) -> None:

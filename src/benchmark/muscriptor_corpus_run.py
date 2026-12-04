@@ -1497,6 +1497,19 @@ def run_muscriptor_corpus(
             continue
         state.source = source
         state.source_audio_kwargs = source_audio_kwargs
+        prior_row = resume_rows.get(state.loaded.view.simfile_id)
+        if (
+            request.resume
+            and prior_row is not None
+            and not _prior_source_matches(prior_row, source)
+        ):
+            _set_resume_rejection_failed(
+                state.snapshot,
+                prior_row,
+                "prediction_artifact_invalid",
+                "source evidence does not match persisted run evidence",
+            )
+            continue
         state.snapshot["source_audio_id"] = source.source_audio_id
         state.snapshot["source_audio_sha256"] = source.source_audio_sha256
         state.snapshot["source_duration_sec"] = source.duration_sec
