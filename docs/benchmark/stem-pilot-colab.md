@@ -159,6 +159,18 @@ The CLI can also upload the hash-verified scope, reference evidence, and source 
 
 `google.colab.userdata.get` requires the Colab notebook UI. Verify access to the required Colab Secrets on the runtime before running the credentialed cells. Keep secret values out of CLI arguments and logs. [Colab Secrets API](https://github.com/googlecolab/colabtools/blob/main/google/colab/userdata.py)
 
+## Three-song CLI integration
+
+Managed Colab executed both models with all three prepared input views at implementation commit `6f119d943bf107a9640cd658390e343c7add53f2`. The shared preparation selected ranks 1–3, simfile IDs `135`, `276`, and `85`. The CLI transferred the prepared archive from GPU to CPU and verified SHA-256 `e6783e5775794feaccecc20af4cdf0c87c99a6b2d34f192506852bd6d8bee376` before extraction. Both models consumed identical source and canonical input hashes for each matching view and song. All six snapshots, reports, and retained prediction artifacts reconciled. Each model used one runtime identity across its three views.
+
+| Input view | OaF TF2.15.1 CPU run | MuScriptor Tesla T4 run |
+| --- | --- | --- |
+| Full mix | `oaf-bdf963a4ef092b82` | `muscriptor-935b49e52db294a8` |
+| Spleeter drums | `oaf-9a3f7b0688bd2534` | `muscriptor-c006aa1ab3c1f9bc` |
+| HTDemucs drums | `oaf-2132db1a582ba842` | `muscriptor-d7b30e0e7a45c4d4` |
+
+Each run inferred all three songs successfully. The worktree retains the logs and archives under `artifacts/benchmark/hpa-319/september/colab-integration/`. The OaF archive has SHA-256 `df58d876791a7be3d075053b51878a93f428f53e60c47c49a92feab2fb62fe41`. The MuScriptor archive has SHA-256 `dd76086c712e00e03b793e2266b97c28b1d6bcdf84b6ad58dc00a2e80161171e`. The live Drive recovery drill and the final 30-song pilot require a fresh operator-authorized Drive mount.
+
 ## Measured Task 0 feasibility evidence
 
 The retained manifest checksums and the 180 timing event paths were verified through the Drive connector. The original scope was recovered from the PR #39 chat and verified byte-for-byte. The Cloud environment reports unrestricted outbound access.
