@@ -413,6 +413,10 @@ def test_task6_infers_only_the_two_derived_views_after_resolving_membership(
     assert all(item["htdemucs"]["status"] == "success" for item in snapshot["items"])
     parent = parse_oaf_corpus_run(fixture.run_path.read_bytes())
     full_config = parent["inference_config"]
+    lock_sha256 = {
+        name: hashlib.sha256((FIXTURE_ROOT / name / "model.json").read_bytes()).hexdigest()
+        for name in ("spleeter", "htdemucs")
+    }
     for item in snapshot["items"]:
         for view_id, view_name in (
             (SPLEETER_INPUT_VIEW_ID, "spleeter"),
@@ -422,7 +426,11 @@ def test_task6_infers_only_the_two_derived_views_after_resolving_membership(
             assert view["input_view_id"] == view_id
             assert view["input"]["input_view_id"] == view_id
             assert view["input"]["input_audio_sha256"] in {"c" * 64, "d" * 64}
-            assert view["inference_config"] == {**full_config, "input_view_id": view_id}
+            assert view["inference_config"] == {
+                **full_config,
+                "input_view_id": view_id,
+                "separator_lock_sha256": lock_sha256[view_name],
+            }
 
 
 def test_task6_postflight_root_drift_restores_pending_views_without_reports(
@@ -2116,7 +2124,7 @@ def test_view_inference_config_rejects_missing_config() -> None:
     from src.benchmark.separation_pilot import SeparationRunError, _view_inference_config
 
     with pytest.raises(SeparationRunError, match="parent inference config is unavailable"):
-        _view_inference_config({}, SPLEETER_INPUT_VIEW_ID)
+        _view_inference_config({}, SPLEETER_INPUT_VIEW_ID, "d" * 64)
 
 
 def _full_mix_inference_config() -> dict[str, str]:
@@ -2137,16 +2145,17 @@ def test_view_inference_config_rejects_empty_view_id() -> None:
 
     parent = {"inference_config": _full_mix_inference_config()}
     with pytest.raises(SeparationRunError, match="derived input view identity is invalid"):
-        _view_inference_config(parent, "")
+        _view_inference_config(parent, "", "d" * 64)
 
 
-def test_view_inference_config_swaps_view_id() -> None:
+def test_view_inference_config_binds_view_and_separator_lock() -> None:
     from src.benchmark.separation_pilot import _view_inference_config
 
     parent = {"inference_config": _full_mix_inference_config()}
-    config, sha = _view_inference_config(parent, SPLEETER_INPUT_VIEW_ID)
+    config, sha = _view_inference_config(parent, SPLEETER_INPUT_VIEW_ID, "d" * 64)
     assert config["input_view_id"] == SPLEETER_INPUT_VIEW_ID
-    assert isinstance(sha, str)
+    assert config["separator_lock_sha256"] == "d" * 64
+    assert sha != _view_inference_config(parent, SPLEETER_INPUT_VIEW_ID, "e" * 64)[1]
 
 
 def test_resolve_retained_stem_rejects_missing_path(tmp_path: Path) -> None:

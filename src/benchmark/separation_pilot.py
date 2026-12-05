@@ -58,12 +58,16 @@ from src.benchmark.cohort_scoring import (
 )
 from src.benchmark.corpus_cache import CacheIndexStore, ResolvedSourceAudio, resolve_source_audio
 from src.benchmark.durability import atomic_replace_bytes
-from src.benchmark.input_view import materialize_derived_audio
+from src.benchmark.input_view import (
+    FULL_MIX_INPUT_VIEW_ID,
+    HTDEMUCS_INPUT_VIEW_ID,
+    SPLEETER_INPUT_VIEW_ID,
+    materialize_derived_audio,
+)
 from src.benchmark.mapping import map_oaf_prediction
 from src.benchmark.oaf_corpus_run import (
     OAF_CORPUS_REQUEST_TIMEOUT_SECONDS,
     OAF_CORPUS_RUN_SCHEMA,
-    OAF_FULL_MIX_INPUT_VIEW_ID,
     OAF_INFERENCE_CONFIG_SCHEMA,
     OAF_PREDICTION_MAP_ID,
     OAF_WORKER_CLOSE_TIMEOUT_SECONDS,
@@ -123,8 +127,6 @@ from src.benchmark.separators import (
 from src.benchmark.taxonomy import DTX_LANE_MAP_VERSION, TAXONOMY_VERSION
 
 SEPARATION_RUN_SCHEMA = "crux.oaf-separation-run/v1"
-SPLEETER_INPUT_VIEW_ID = "crux.oaf-spleeter4-drums-mono44k1-pcm16/v1"
-HTDEMUCS_INPUT_VIEW_ID = "crux.oaf-htdemucs-drums-mono44k1-pcm16/v1"
 
 SEPARATION_FAILURE_TO_COHORT_REASON = {
     "separation_failed": "inference_failed",
@@ -380,7 +382,7 @@ def _validate_view_row(value: object, *, field: str, derived: bool) -> None:
         }.get(field)
         if expected is not None and input_view_id != expected:
             raise SeparationRunError(f"{field} input view identity is invalid")
-    elif field == "full_mix" and input_view_id != OAF_FULL_MIX_INPUT_VIEW_ID:
+    elif field == "full_mix" and input_view_id != FULL_MIX_INPUT_VIEW_ID:
         raise SeparationRunError("full_mix input view identity is invalid")
 
     input_evidence = value.get("input")
@@ -620,10 +622,10 @@ def _validate_parent_identity(
         != parent["backend_descriptor_sha256"]
     ):
         raise SeparationRunError("parent OaF descriptor hash is invalid")
-    if parent.get("input_view_id") != OAF_FULL_MIX_INPUT_VIEW_ID:
+    if parent.get("input_view_id") != FULL_MIX_INPUT_VIEW_ID:
         raise SeparationRunError("parent OaF input view is not the full-mix control")
     config = parent.get("inference_config")
-    if not isinstance(config, Mapping) or config.get("input_view_id") != OAF_FULL_MIX_INPUT_VIEW_ID:
+    if not isinstance(config, Mapping) or config.get("input_view_id") != FULL_MIX_INPUT_VIEW_ID:
         raise SeparationRunError("parent inference config has mixed OaF identity")
     if config.get("schema") != OAF_INFERENCE_CONFIG_SCHEMA:
         raise SeparationRunError("parent inference config must use the frozen TF1 schema")
@@ -661,7 +663,7 @@ def _validate_parent_identity(
         if not isinstance(item, Mapping):
             raise SeparationRunError("parent run item is invalid")
         row_view = item.get("input_view_id")
-        if row_view is not None and row_view != OAF_FULL_MIX_INPUT_VIEW_ID:
+        if row_view is not None and row_view != FULL_MIX_INPUT_VIEW_ID:
             raise SeparationRunError("parent run contains mixed OaF input views")
         row_config = item.get("inference_config_sha256")
         if row_config is not None and row_config != config_sha:
@@ -778,7 +780,7 @@ def _subset_parent_rows(
         parent_status = parent_row.get("execution_disposition")
         if not isinstance(parent_status, str) or parent_status not in _PARENT_STATUSES:
             raise SeparationRunError("parent run item status is invalid")
-        parent_input_view_id = parent_row.get("input_view_id") or OAF_FULL_MIX_INPUT_VIEW_ID
+        parent_input_view_id = parent_row.get("input_view_id") or FULL_MIX_INPUT_VIEW_ID
         full_mix = {
             "status": parent_status,
             "failure_code": parent_row.get("runner_failure_code"),
@@ -1289,15 +1291,17 @@ def _resolve_pilot_sources(
 def _view_inference_config(
     parent: Mapping[str, object],
     input_view_id: str,
+    separator_lock_sha256: str,
 ) -> tuple[dict[str, str], str]:
-    """Derive one view config with the sole semantic change being its view ID."""
+    """Bind a derived inference config to the view and its separator lock."""
     full_mix = parent.get("inference_config")
     if not isinstance(full_mix, Mapping):
         raise SeparationRunError("parent inference config is unavailable")
     config = dict(full_mix)
-    if not isinstance(input_view_id, str) or not input_view_id:
+    if input_view_id not in (SPLEETER_INPUT_VIEW_ID, HTDEMUCS_INPUT_VIEW_ID):
         raise SeparationRunError("derived input view identity is invalid")
     config["input_view_id"] = input_view_id
+    config["separator_lock_sha256"] = separator_lock_sha256
     try:
         config_sha = inference_config_sha256(config)
     except (StrictJsonError, TypeError, ValueError) as error:
@@ -1990,10 +1994,6 @@ def run_oaf_separation_pilot(
             sha256=parent["backend_descriptor_sha256"],  # type: ignore[arg-type]
         )
         _validate_frozen_oaf_binding(parent)
-        view_configs = {
-            "spleeter": _view_inference_config(parent, SPLEETER_INPUT_VIEW_ID),
-            "htdemucs": _view_inference_config(parent, HTDEMUCS_INPUT_VIEW_ID),
-        }
         try:
             for separator_id, loaded_lock, interpreter, model_root in (
                 (
@@ -2029,6 +2029,10 @@ def run_oaf_separation_pilot(
         # exact lock objects carried by the runtimes that will execute.
         spleeter = runtimes[SPLEETER_SEPARATOR_ID].lock
         htdemucs = runtimes[HTDEMUCS_SEPARATOR_ID].lock
+        view_configs = {
+            "spleeter": _view_inference_config(parent, SPLEETER_INPUT_VIEW_ID, spleeter.sha256),
+            "htdemucs": _view_inference_config(parent, HTDEMUCS_INPUT_VIEW_ID, htdemucs.sha256),
+        }
         rows = _subset_parent_rows(
             subset,
             parent,

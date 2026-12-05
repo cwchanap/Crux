@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import errno
 import math
+import platform
 import re
 import resource
+import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterable, Mapping
@@ -54,7 +56,11 @@ from src.benchmark.cohort_scoring import (
 )
 from src.benchmark.corpus_cache import CacheIndexStore, ResolvedSourceAudio, resolve_source_audio
 from src.benchmark.durability import atomic_replace_bytes
-from src.benchmark.input_view import materialize_full_mix_audio
+from src.benchmark.input_view import (
+    BENCHMARK_INPUT_VIEW_IDS,
+    FULL_MIX_INPUT_VIEW_ID,
+    materialize_full_mix_audio,
+)
 from src.benchmark.mapping import map_muscriptor_prediction
 from src.benchmark.muscriptor_model import (
     MuscriptorModelLock,
@@ -89,6 +95,7 @@ from src.benchmark.reference_timing_manifest import (
     load_reference_timing_manifest,
 )
 from src.benchmark.reports import write_cohort_reports
+from src.benchmark.stem_pilot_inputs import load_prepared_input_manifest, materialize_prepared_audio
 from src.benchmark.taxonomy import (
     DTX_LANE_MAP_VERSION,
     MUSCRIPTOR_PREDICTION_MAP_ID,
@@ -97,7 +104,7 @@ from src.benchmark.taxonomy import (
 
 MUSCRIPTOR_CORPUS_RUN_SCHEMA = "crux.muscriptor-corpus-run/v1"
 MUSCRIPTOR_INFERENCE_CONFIG_SCHEMA = "crux.muscriptor-inference-config/v1"
-MUSCRIPTOR_FULL_MIX_INPUT_VIEW_ID = "crux.oaf-full-mix-mono44k1-pcm16/v1"
+MUSCRIPTOR_FULL_MIX_INPUT_VIEW_ID = FULL_MIX_INPUT_VIEW_ID
 MUSCRIPTOR_CANONICALIZATION_REVISION = "librosa-soxr-hq-mono44k1-soundfile-pcm16/v1"
 MUSCRIPTOR_ADAPTER_REVISION = "crux.muscriptor-adapter/v1"
 
@@ -118,6 +125,7 @@ class MuscriptorCorpusRunRequest:
     exclude_simfile_ids: tuple[int, ...] = ()
     resume: bool = False
     crux_commit: str | None = None
+    prepared_input_manifest_path: Path | None = None
 
     def __post_init__(self) -> None:
         for field in (
@@ -128,6 +136,10 @@ class MuscriptorCorpusRunRequest:
         ):
             if not isinstance(getattr(self, field), Path):
                 raise TypeError(f"{field} must be a Path")
+        if self.prepared_input_manifest_path is not None and not isinstance(
+            self.prepared_input_manifest_path, Path
+        ):
+            raise TypeError("prepared_input_manifest_path must be a Path")
         include_ids, exclude_ids = _normalize_scope(
             self.include_simfile_ids, self.exclude_simfile_ids
         )
@@ -211,6 +223,7 @@ RUNNER_FAILURE_TO_COHORT_REASON: dict[str, str] = {
     "source_audio_unavailable": "inference_failed",
     "source_audio_decode_failed": "inference_failed",
     "canonical_input_failed": "inference_failed",
+    "prepared_input_failed": "inference_failed",
     "backend_unavailable": "backend_unavailable",
     "worker_protocol_failed": "backend_unavailable",
     "inference_failed": "inference_failed",
@@ -302,6 +315,9 @@ def build_inference_config(
     lock: MuscriptorModelLock,
     descriptor: BackendDescriptor,
     model_lock_sha256: str,
+    *,
+    input_view_id: str = MUSCRIPTOR_FULL_MIX_INPUT_VIEW_ID,
+    separator_lock_sha256: str | None = None,
 ) -> dict[str, object]:
     """Build the closed inference-semantic identity payload from the lock."""
     if not isinstance(lock, MuscriptorModelLock):
@@ -318,7 +334,12 @@ def build_inference_config(
         "checkpoint_sha256": lock.checkpoint_sha256,
         "adapter_revision": MUSCRIPTOR_ADAPTER_REVISION,
         "prediction_map_version": MUSCRIPTOR_PREDICTION_MAP_ID,
-        "input_view_id": MUSCRIPTOR_FULL_MIX_INPUT_VIEW_ID,
+        "input_view_id": input_view_id,
+        **(
+            {"separator_lock_sha256": separator_lock_sha256}
+            if separator_lock_sha256 is not None
+            else {}
+        ),
         "canonicalization_revision": MUSCRIPTOR_CANONICALIZATION_REVISION,
         "device": lock.device,
         "dtype": lock.dtype,
@@ -337,7 +358,16 @@ def build_inference_config(
 
 def inference_config_sha256(payload: Mapping[str, object]) -> str:
     """Hash exactly one canonical MuScriptor inference configuration."""
-    if not isinstance(payload, Mapping) or set(payload) != _INFERENCE_CONFIG_FIELDS:
+    if not isinstance(payload, Mapping) or "input_view_id" not in payload:
+        raise StrictJsonError("inference config must contain the exact key set")
+    view = payload["input_view_id"]
+    if not isinstance(view, str) or view not in BENCHMARK_INPUT_VIEW_IDS:
+        raise StrictJsonError("inference config input_view_id is invalid")
+    expected_fields = _INFERENCE_CONFIG_FIELDS
+    if view != FULL_MIX_INPUT_VIEW_ID:
+        expected_fields = expected_fields | {"separator_lock_sha256"}
+        _require_hash(payload.get("separator_lock_sha256"), "separator_lock_sha256")
+    if set(payload) != expected_fields:
         raise StrictJsonError("inference config must contain the exact key set")
     if payload.get("schema") != MUSCRIPTOR_INFERENCE_CONFIG_SCHEMA:
         raise StrictJsonError(
@@ -360,8 +390,6 @@ def inference_config_sha256(payload: Mapping[str, object]) -> str:
         raise StrictJsonError("inference config adapter_revision is invalid")
     if payload["prediction_map_version"] != MUSCRIPTOR_PREDICTION_MAP_ID:
         raise StrictJsonError("inference config prediction_map_version is invalid")
-    if payload["input_view_id"] != MUSCRIPTOR_FULL_MIX_INPUT_VIEW_ID:
-        raise StrictJsonError("inference config input_view_id is invalid")
     if payload["canonicalization_revision"] != MUSCRIPTOR_CANONICALIZATION_REVISION:
         raise StrictJsonError("inference config canonicalization_revision is invalid")
     if not isinstance(payload["instruments"], list) or payload["instruments"] != ["drums"]:
@@ -454,6 +482,7 @@ def build_run_id(
     prediction_map_version: str = MUSCRIPTOR_PREDICTION_MAP_ID,
     input_view_id: str = MUSCRIPTOR_FULL_MIX_INPUT_VIEW_ID,
     adapter_revision: str = MUSCRIPTOR_ADAPTER_REVISION,
+    prepared_input_manifest_sha256: str | None = None,
 ) -> str:
     """Derive a deterministic run identity from every frozen execution input."""
     include, exclude = _normalize_scope(include_simfile_ids, exclude_simfile_ids)
@@ -489,6 +518,10 @@ def build_run_id(
     ):
         if not isinstance(values[field], str) or not values[field]:
             raise StrictJsonError(f"{field} must be a nonempty string")
+    if prepared_input_manifest_sha256 is not None:
+        values["prepared_input_manifest_sha256"] = _require_hash(
+            prepared_input_manifest_sha256, "prepared_input_manifest_sha256"
+        )
     if crux_commit is not None:
         values["crux_commit"] = _require_commit(crux_commit)
     return "muscriptor-" + sha256_hex(canonical_json_bytes(values))[:16]
@@ -509,6 +542,79 @@ def _normalize_snapshot_value(value: object) -> JsonValue:
     if isinstance(value, (list, tuple)):
         return [_normalize_snapshot_value(item) for item in value]
     raise StrictJsonError(f"unsupported run snapshot value: {type(value).__name__}")
+
+
+def _measure_runtime_environment(device: str) -> dict[str, JsonValue]:
+    """Read the hardware and libraries used by the production in-process adapter."""
+    import torch
+
+    device_name = platform.machine()
+    capability = driver = None
+    if device.startswith("cuda"):
+        if not torch.cuda.is_available():
+            raise RuntimeError(f"locked MuScriptor device {device} is unavailable")
+        device_name = torch.cuda.get_device_name(device)
+        capability = list(torch.cuda.get_device_capability(device))
+        try:
+            drivers = subprocess.run(
+                ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
+                text=True,
+                check=True,
+                capture_output=True,
+                timeout=5,
+            ).stdout.splitlines()
+        except (OSError, subprocess.SubprocessError):
+            drivers = []
+        versions = sorted({line.strip() for line in drivers if line.strip()})
+        driver = ", ".join(versions) or None
+    elif device == "mps" and not torch.backends.mps.is_available():
+        raise RuntimeError("locked MuScriptor device mps is unavailable")
+    return {
+        "python_version": platform.python_version(),
+        "torch_version": str(torch.__version__),
+        "cuda_version": torch.version.cuda,
+        "cudnn_version": torch.backends.cudnn.version(),
+        "device": device,
+        "device_name": device_name,
+        "compute_capability": capability,
+        "nvidia_driver_version": driver,
+    }
+
+
+def _validate_runtime_environment(snapshot: dict[str, JsonValue]) -> None:
+    if "runtime_environment" not in snapshot and "environment_sha256" not in snapshot:
+        return
+    environment = snapshot.get("runtime_environment")
+    expected_digest = _require_hash(snapshot.get("environment_sha256"), "environment_sha256")
+    if not isinstance(environment, dict) or (
+        sha256_hex(canonical_json_bytes(environment)) != expected_digest
+        or environment.get("device") != snapshot.get("device")
+        or "prepared_input_manifest_sha256" not in snapshot
+    ):
+        raise StrictJsonError("runtime_environment does not match its prepared run")
+    required = ("device", "device_name", "python_version", "torch_version")
+    optional = ("cuda_version", "cudnn_version", "nvidia_driver_version", "compute_capability")
+    if set(environment) != {*required, *optional} or any(
+        not isinstance(environment[k], str) or not environment[k] for k in required
+    ):
+        raise StrictJsonError("invalid MuScriptor runtime environment")
+    if any(
+        environment[k] is not None and not isinstance(environment[k], str)
+        for k in ("cuda_version", "nvidia_driver_version")
+    ) or (
+        environment["cudnn_version"] is not None and type(environment["cudnn_version"]) is not int
+    ):
+        raise StrictJsonError("invalid MuScriptor runtime versions")
+    capability = environment["compute_capability"]
+    if environment["device"].startswith("cuda"):
+        if (
+            not environment["cuda_version"]
+            or not isinstance(capability, list)
+            or (len(capability) != 2 or any(type(n) is not int or n < 0 for n in capability))
+        ):
+            raise StrictJsonError("missing MuScriptor CUDA runtime evidence")
+    elif capability is not None or environment["nvidia_driver_version"] is not None:
+        raise StrictJsonError("unexpected MuScriptor GPU hardware evidence")
 
 
 def _validate_snapshot(snapshot: dict[str, JsonValue]) -> dict[str, JsonValue]:
@@ -547,6 +653,11 @@ def _validate_snapshot(snapshot: dict[str, JsonValue]) -> dict[str, JsonValue]:
             if disposition == "skipped" and simfile_id not in set(normalized_exclude):
                 raise StrictJsonError("skipped item requires explicit filter exclusion")
         item_rows.append(raw_item)
+    if "prepared_input_manifest_sha256" in snapshot:
+        _require_hash(snapshot["prepared_input_manifest_sha256"], "prepared_input_manifest_sha256")
+        if item_ids != set(normalized_include):
+            raise StrictJsonError("prepared run items must match the selected membership")
+    _validate_runtime_environment(snapshot)
     item_rows.sort(key=lambda item: int(item["simfile_id"]))
     snapshot["items"] = item_rows
 
@@ -1013,7 +1124,7 @@ def _cohort_item_from_run_row(
             if not prediction_artifact_matches_run_row(
                 artifact,
                 row,
-                expected_input_view_id=MUSCRIPTOR_FULL_MIX_INPUT_VIEW_ID,
+                expected_input_view_id=identity.input_view_id,
             ):
                 return cohort_item_without_prediction(
                     identity,
@@ -1146,7 +1257,7 @@ def _build_run_header(
         "inference_config": dict(inference_config),
         "inference_config_sha256": inference_config_sha,
         "prediction_map_version": MUSCRIPTOR_PREDICTION_MAP_ID,
-        "input_view_id": MUSCRIPTOR_FULL_MIX_INPUT_VIEW_ID,
+        "input_view_id": inference_config["input_view_id"],
         "canonicalization_revision": MUSCRIPTOR_CANONICALIZATION_REVISION,
         "device": lock.device,
         "dtype": lock.dtype,
@@ -1207,6 +1318,19 @@ def _cohort_identity_from_snapshot(snapshot: Mapping[str, object]) -> CohortIden
     }
     if any(not isinstance(value, str) or not value for value in values.values()):
         raise ValueError("run snapshot does not contain a complete cohort identity")
+    view = values["input_view_id"]
+    if view not in BENCHMARK_INPUT_VIEW_IDS:
+        raise ValueError("run snapshot input view is unsupported")
+    if view != FULL_MIX_INPUT_VIEW_ID or "prepared_input_manifest_sha256" in snapshot:
+        _require_hash(
+            snapshot.get("prepared_input_manifest_sha256"), "prepared_input_manifest_sha256"
+        )
+        if not (
+            isinstance(inference_config, Mapping)
+            and inference_config.get("input_view_id") == view
+            and inference_config_sha256(inference_config) == snapshot.get("inference_config_sha256")
+        ):
+            raise ValueError("run snapshot inference configuration disagrees with input identity")
     return CohortIdentity(**values)  # type: ignore[arg-type]
 
 
@@ -1277,6 +1401,9 @@ def classify_muscriptor_backend_error(code: str) -> tuple[str | None, str]:
 _RUN_IDENTITY_FIELDS = (
     "schema",
     "run_id",
+    "prepared_input_manifest_sha256",
+    "environment_sha256",
+    "runtime_environment",
     "reference_manifest_sha256",
     "reference_manifest_version",
     "reference_timing_manifest_sha256",
@@ -1348,13 +1475,39 @@ def run_muscriptor_corpus(
         reference_manifest = load_reference_set_manifest(request.reference_manifest_path)
         timing_manifest = load_reference_timing_manifest(request.timing_manifest_path)
         loaded_ids = {row.view.simfile_id for row in reference_manifest.rows}
+        prepared = (
+            load_prepared_input_manifest(request.prepared_input_manifest_path)
+            if request.prepared_input_manifest_path is not None
+            else None
+        )
+        prepared_rows = {row.simfile_id: row for row in prepared.rows} if prepared else {}
+        if prepared is not None:
+            if (
+                prepared.reference_manifest_sha256 != reference_manifest.manifest_sha256
+                or prepared.timing_manifest_sha256 != timing_manifest.manifest_sha256
+                or not prepared_rows
+                or not prepared_rows.keys() <= loaded_ids
+            ):
+                raise ValueError("prepared input membership or reference lineage mismatch")
+            loaded_ids = set(prepared_rows)
         include_ids, exclude_ids = _validate_scope(
             request.include_simfile_ids,
             request.exclude_simfile_ids,
             loaded_ids,
         )
+        scoring_manifest = reference_manifest
+        if prepared is not None:
+            if not include_ids:
+                include_ids = tuple(sorted(loaded_ids - set(exclude_ids)))
+            selected_ids = set(include_ids)
+            scoring_manifest = replace(
+                reference_manifest,
+                rows=tuple(
+                    row for row in reference_manifest.rows if row.view.simfile_id in selected_ids
+                ),
+            )
         mappings = preflight_reference_mappings(
-            reference_manifest,
+            scoring_manifest,
             timing_manifest,
             timing_output_root=request.timing_manifest_path.parent.parent,
         )
@@ -1364,7 +1517,14 @@ def run_muscriptor_corpus(
         model_lock_sha = compute_model_lock_sha256(lock_path)
         verify_muscriptor_checkpoint(lock, checkpoint_dir)
         descriptor = _expected_muscriptor_descriptor(lock)
-        inference_payload = build_inference_config(lock, descriptor, model_lock_sha)
+        view = prepared.input_view_id if prepared else FULL_MIX_INPUT_VIEW_ID
+        inference_payload = build_inference_config(
+            lock,
+            descriptor,
+            model_lock_sha,
+            input_view_id=view,
+            separator_lock_sha256=prepared.separator_lock_sha256 if prepared else None,
+        )
         config_sha = inference_config_sha256(inference_payload)
         run_id = build_run_id(
             reference_manifest.manifest_sha256,
@@ -1379,6 +1539,8 @@ def run_muscriptor_corpus(
             reference_manifest_version=reference_manifest.corpus_version,
             reference_timing_version=timing_manifest.corpus_version,
             crux_commit=request.crux_commit,
+            input_view_id=view,
+            prepared_input_manifest_sha256=prepared.sha256 if prepared else None,
         )
     except (
         OSError,
@@ -1394,6 +1556,13 @@ def run_muscriptor_corpus(
     reports_path = run_dir / "reports"
     input_root = run_dir / "inputs"
     try:
+        if prepared is not None:
+            temporary_root = input_root.resolve()
+            for shared_root in (prepared.path.parent.resolve(), request.cache_dir.resolve()):
+                if temporary_root.is_relative_to(shared_root) or shared_root.is_relative_to(
+                    temporary_root
+                ):
+                    raise ValueError("run inputs overlap the shared input directory")
         started_at = _timestamp(clock())
     except (OSError, TypeError, ValueError, RuntimeError):
         return _fatal_outcome()
@@ -1410,6 +1579,19 @@ def run_muscriptor_corpus(
         started_at=started_at,
     )
 
+    if prepared is not None:
+        header["prepared_input_manifest_sha256"] = prepared.sha256
+        header["include_simfile_ids"] = list(include_ids)
+        if backend_factory is create_backend:
+            try:
+                environment = _measure_runtime_environment(lock.device)
+            except (ImportError, OSError, RuntimeError, ValueError, AssertionError) as error:
+                return _fatal_outcome(
+                    fatal_reason=f"runtime_environment_failed: {_bounded_error(error)}"
+                )
+            header["runtime_environment"] = environment
+            header["environment_sha256"] = sha256_hex(canonical_json_bytes(environment))
+
     resume_rows: dict[int, Mapping[str, object]] = {}
     if request.resume and run_path.exists():
         try:
@@ -1417,6 +1599,12 @@ def run_muscriptor_corpus(
                 read_regular_file_no_follow(run_path), expected_run_id=run_id
             )
             if not _resume_snapshot_matches_header(prior_snapshot, header):
+                if prior_snapshot.get("environment_sha256") != header.get("environment_sha256"):
+                    return _fatal_outcome(
+                        fatal_reason="runtime_environment_mismatch",
+                        run_id=run_id,
+                        run_path=run_path,
+                    )
                 return _fatal_outcome()
             prior_items = prior_snapshot.get("items", [])
             if isinstance(prior_items, list):
@@ -1436,7 +1624,7 @@ def run_muscriptor_corpus(
         states: list[_MuscriptorExecutionState] = []
         include_set = set(include_ids)
         exclude_set = set(exclude_ids)
-        for loaded in sorted(reference_manifest.rows, key=lambda row: row.view.simfile_id):
+        for loaded in sorted(scoring_manifest.rows, key=lambda row: row.view.simfile_id):
             simfile_id = loaded.view.simfile_id
             if include_set and simfile_id not in include_set:
                 continue
@@ -1450,6 +1638,8 @@ def run_muscriptor_corpus(
             states.append(state)
             if simfile_id in exclude_set:
                 _set_skipped(row)
+            elif prepared is not None and (cause := prepared_rows[simfile_id].failure_code):
+                _set_failed(row, "prepared_input_failed", cause)
             elif loaded.view.eligibility_status != "eligible":
                 _set_quarantined(row)
         _write_snapshot_checkpoint(run_path, header, (state.snapshot for state in states))
@@ -1539,7 +1729,11 @@ def run_muscriptor_corpus(
             assert state.source is not None
             assert state.source_audio_kwargs is not None
             simfile_id = state.loaded.view.simfile_id
-            canonical_path = input_root / str(simfile_id) / "full-mix.wav"
+            canonical_path = (
+                input_root
+                / str(simfile_id)
+                / ("full-mix.wav" if view == FULL_MIX_INPUT_VIEW_ID else "drums.wav")
+            )
             prediction_target = prediction_path(
                 request.output_dir,
                 simfile_id=simfile_id,
@@ -1590,19 +1784,29 @@ def run_muscriptor_corpus(
                 continue
 
             try:
-                audio = materialize_full_mix_audio(
-                    state.source,
-                    canonical_path,
-                    input_root=input_root,
-                    input_view_id=MUSCRIPTOR_FULL_MIX_INPUT_VIEW_ID,
-                    max_input_audio_frames=None,
-                )
+                if prepared is None:
+                    audio = materialize_full_mix_audio(
+                        state.source,
+                        canonical_path,
+                        input_root=input_root,
+                        input_view_id=view,
+                        max_input_audio_frames=None,
+                    )
+                else:
+                    audio = materialize_prepared_audio(
+                        prepared,
+                        prepared_rows[simfile_id],
+                        state.source,
+                        canonical_path,
+                        cache_dir=request.cache_dir,
+                        max_input_audio_frames=None,
+                    )
                 if not isinstance(audio, CanonicalAudio):
                     raise ValueError("canonical materializer returned invalid audio")
                 if (
                     audio.source_audio_id != state.source.source_audio_id
                     or audio.source_audio_sha256 != state.source.source_audio_sha256
-                    or audio.input_view_id != MUSCRIPTOR_FULL_MIX_INPUT_VIEW_ID
+                    or audio.input_view_id != view
                     or audio.path.resolve() != canonical_path.resolve()
                 ):
                     raise ValueError("canonical materializer returned mismatched audio identity")
@@ -1691,7 +1895,7 @@ def run_muscriptor_corpus(
                         and not prediction_artifact_matches_run_row(
                             artifact,
                             prior_row,
-                            expected_input_view_id=MUSCRIPTOR_FULL_MIX_INPUT_VIEW_ID,
+                            expected_input_view_id=view,
                         )
                     ):
                         _set_resume_rejection_failed(

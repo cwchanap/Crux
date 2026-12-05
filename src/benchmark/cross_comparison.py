@@ -530,8 +530,8 @@ def publish_cross_comparisons(request: CrossComparisonRequest) -> CrossCompariso
             stage = Path(stage_name)
             compare_oaf_muscriptor(
                 ComparisonRequest(
-                    oaf_run_path=request.oaf_run_path,
-                    muscriptor_run_path=request.muscriptor_run_path,
+                    left_run_path=request.oaf_run_path,
+                    right_run_path=request.muscriptor_run_path,
                     reference_manifest_path=request.reference_manifest_path,
                     timing_manifest_path=request.timing_manifest_path,
                     output_dir=stage / _COMPARISON_DIRS["oaf_muscriptor_full_mix"],

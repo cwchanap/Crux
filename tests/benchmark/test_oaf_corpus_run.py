@@ -1023,7 +1023,8 @@ def test_inference_config_has_exact_keys_and_deterministic_hash() -> None:
     }
     first_hash = inference_config_sha256(payload)
     assert first_hash == inference_config_sha256(dict(payload))
-    assert first_hash != inference_config_sha256({**payload, "input_view_id": "other/v1"})
+    with pytest.raises(StrictJsonError, match="unsupported input_view_id"):
+        inference_config_sha256({**payload, "input_view_id": "other/v1"})
     assert first_hash != inference_config_sha256({**payload, "adapter_revision": "other/v1"})
     assert first_hash != inference_config_sha256({**payload, "checkpoint_archive_sha256": SHA_C})
     assert first_hash != inference_config_sha256({**payload, "backend_descriptor_sha256": SHA_C})
@@ -1034,8 +1035,21 @@ def test_inference_config_has_exact_keys_and_deterministic_hash() -> None:
         descriptor,
         SHA_B,
         input_view_id=derived_view,
+        separator_lock_sha256=SHA_C,
     )
-    assert derived_payload == {**payload, "input_view_id": derived_view}
+    assert derived_payload == {
+        **payload,
+        "input_view_id": derived_view,
+        "separator_lock_sha256": SHA_C,
+    }
+    for invalid in (
+        {**payload, "separator_lock_sha256": SHA_C},
+        {**payload, "input_view_id": derived_view},
+        {**derived_payload, "separator_lock_sha256": "invalid"},
+        {**derived_payload, "some_other_key": 1},
+    ):
+        with pytest.raises(StrictJsonError):
+            inference_config_sha256(invalid)
     assert inference_config_sha256(derived_payload) != first_hash
 
 
@@ -1219,6 +1233,7 @@ def test_backend_error_policy_is_closed_and_unknown_errors_poison() -> None:
         "source_audio_unavailable": "inference_failed",
         "source_audio_decode_failed": "inference_failed",
         "canonical_input_failed": "inference_failed",
+        "prepared_input_failed": "inference_failed",
         "backend_unavailable": "backend_unavailable",
         "worker_protocol_failed": "backend_unavailable",
         "inference_failed": "inference_failed",

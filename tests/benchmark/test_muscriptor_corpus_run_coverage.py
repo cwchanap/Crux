@@ -2598,6 +2598,7 @@ def test_runner_failure_mapping_covers_all_reasons() -> None:
         "source_audio_unavailable": "inference_failed",
         "source_audio_decode_failed": "inference_failed",
         "canonical_input_failed": "inference_failed",
+        "prepared_input_failed": "inference_failed",
         "backend_unavailable": "backend_unavailable",
         "worker_protocol_failed": "backend_unavailable",
         "inference_failed": "inference_failed",

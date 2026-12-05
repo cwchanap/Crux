@@ -60,7 +60,11 @@ from src.benchmark.cohort_scoring import (
 )
 from src.benchmark.corpus_cache import CacheIndexStore, ResolvedSourceAudio, resolve_source_audio
 from src.benchmark.durability import atomic_replace_bytes
-from src.benchmark.input_view import materialize_full_mix_audio
+from src.benchmark.input_view import (
+    BENCHMARK_INPUT_VIEW_IDS,
+    FULL_MIX_INPUT_VIEW_ID,
+    materialize_full_mix_audio,
+)
 from src.benchmark.mapping import map_oaf_prediction
 from src.benchmark.oaf_tf215_runtime import prepare_tf215_runtime
 from src.benchmark.prediction_artifact import (
@@ -83,6 +87,7 @@ from src.benchmark.reference_timing_manifest import (
     load_reference_timing_manifest,
 )
 from src.benchmark.reports import write_cohort_reports
+from src.benchmark.stem_pilot_inputs import load_prepared_input_manifest, materialize_prepared_audio
 from src.benchmark.taxonomy import (
     DTX_LANE_MAP_VERSION,
     OAF_PREDICTION_MAP,
@@ -95,7 +100,7 @@ from src.benchmark.taxonomy import (
 OAF_CORPUS_RUN_SCHEMA = "crux.oaf-corpus-run/v1"
 OAF_INFERENCE_CONFIG_SCHEMA = "crux.oaf-inference-config/v1"
 OAF_TF215_INFERENCE_CONFIG_SCHEMA = "crux.oaf-tf215-inference-config/v1"
-OAF_FULL_MIX_INPUT_VIEW_ID = "crux.oaf-full-mix-mono44k1-pcm16/v1"
+OAF_FULL_MIX_INPUT_VIEW_ID = FULL_MIX_INPUT_VIEW_ID
 OAF_CANONICALIZATION_REVISION = "librosa-soxr-hq-mono44k1-soundfile-pcm16/v1"
 OAF_CORPUS_REQUEST_TIMEOUT_SECONDS = 3600.0
 OAF_WORKER_CLOSE_TIMEOUT_SECONDS = 30.0
@@ -128,6 +133,7 @@ class OafCorpusRunRequest:
     python311: Path | None = None
     runtime_root: Path | None = None
     checkpoint_cache: Path | None = None
+    prepared_input_manifest_path: Path | None = None
 
     def __post_init__(self) -> None:
         for field in (
@@ -138,6 +144,10 @@ class OafCorpusRunRequest:
         ):
             if not isinstance(getattr(self, field), Path):
                 raise TypeError(f"{field} must be a Path")
+        if self.prepared_input_manifest_path is not None and not isinstance(
+            self.prepared_input_manifest_path, Path
+        ):
+            raise TypeError("prepared_input_manifest_path must be a Path or None")
         include_ids, exclude_ids = _normalize_scope(
             self.include_simfile_ids, self.exclude_simfile_ids
         )
@@ -233,6 +243,7 @@ RUNNER_FAILURE_TO_COHORT_REASON: dict[str, str] = {
     "source_audio_unavailable": "inference_failed",
     "source_audio_decode_failed": "inference_failed",
     "canonical_input_failed": "inference_failed",
+    "prepared_input_failed": "inference_failed",
     "backend_unavailable": "backend_unavailable",
     "worker_protocol_failed": "backend_unavailable",
     "inference_failed": "inference_failed",
@@ -258,6 +269,7 @@ _SHA256_FIELDS = frozenset(
         "reference_timing_manifest_sha256",
         "inference_config_sha256",
         "runtime_sha256",
+        "separator_lock_sha256",
     }
 )
 _INFERENCE_CONFIG_FIELDS = frozenset(
@@ -303,6 +315,7 @@ def build_inference_config(
     *,
     input_view_id: str = OAF_FULL_MIX_INPUT_VIEW_ID,
     runtime_sha256: str | None = None,
+    separator_lock_sha256: str | None = None,
 ) -> dict[str, str]:
     """Build the closed, inference-semantic identity payload."""
     if not isinstance(config, OafModelConfig):
@@ -311,8 +324,8 @@ def build_inference_config(
         raise TypeError("descriptor must be BackendDescriptor")
     descriptor_sha256 = _require_hash(descriptor.sha256, "backend_descriptor_sha256")
     model_lock = _require_hash(model_lock_sha256, "model_lock_sha256")
-    if not isinstance(input_view_id, str) or not input_view_id:
-        raise ValueError("input_view_id must be a nonempty string")
+    if not isinstance(input_view_id, str) or input_view_id not in BENCHMARK_INPUT_VIEW_IDS:
+        raise StrictJsonError("unsupported input_view_id")
     checkpoint = _require_hash(
         config.checkpoint.archive_sha256,
         "checkpoint_archive_sha256",
@@ -327,6 +340,12 @@ def build_inference_config(
         "input_view_id": input_view_id,
         "canonicalization_revision": OAF_CANONICALIZATION_REVISION,
     }
+    if input_view_id != FULL_MIX_INPUT_VIEW_ID:
+        payload["separator_lock_sha256"] = _require_hash(
+            separator_lock_sha256, "separator_lock_sha256"
+        )
+    elif separator_lock_sha256 is not None:
+        raise StrictJsonError("separator_lock_sha256 is only valid for derived views")
     if descriptor.payload.get("backend_id") == OAF_TF215_BACKEND_ID:
         payload["schema"] = OAF_TF215_INFERENCE_CONFIG_SCHEMA
         payload["prediction_map_version"] = OAF_TF215_PREDICTION_MAP_ID
@@ -343,6 +362,12 @@ def inference_config_sha256(payload: Mapping[str, object]) -> str:
     fields = _INFERENCE_CONFIG_FIELDS
     if payload.get("schema") == OAF_TF215_INFERENCE_CONFIG_SCHEMA:
         fields = fields | {"runtime_sha256"}
+    if "input_view_id" in payload:
+        view = payload["input_view_id"]
+        if not isinstance(view, str) or view not in BENCHMARK_INPUT_VIEW_IDS:
+            raise StrictJsonError("unsupported input_view_id")
+        if view != FULL_MIX_INPUT_VIEW_ID:
+            fields = fields | {"separator_lock_sha256"}
     if set(payload) != fields:
         raise StrictJsonError("inference config must contain the exact key set")
     normalized: dict[str, str] = {}
@@ -415,6 +440,9 @@ def build_run_id(
     inference_config_sha256: str,
     include_simfile_ids: Iterable[int] = (),
     exclude_simfile_ids: Iterable[int] = (),
+    *,
+    input_view_id: str = FULL_MIX_INPUT_VIEW_ID,
+    prepared_input_manifest_sha256: str | None = None,
 ) -> str:
     """Derive a deterministic cohort-run identity from immutable inputs."""
     include, exclude = _normalize_scope(include_simfile_ids, exclude_simfile_ids)
@@ -437,10 +465,14 @@ def build_run_id(
         "inference_config_sha256": _require_hash(
             inference_config_sha256, "inference_config_sha256"
         ),
-        "input_view_id": OAF_FULL_MIX_INPUT_VIEW_ID,
+        "input_view_id": input_view_id,
         "include_simfile_ids": list(include),
         "exclude_simfile_ids": list(exclude),
     }
+    if prepared_input_manifest_sha256 is not None:
+        values["prepared_input_manifest_sha256"] = _require_hash(
+            prepared_input_manifest_sha256, "prepared_input_manifest_sha256"
+        )
     return "oaf-" + sha256_hex(canonical_json_bytes(values))[:16]
 
 
@@ -527,6 +559,16 @@ def _validate_snapshot(snapshot: dict[str, JsonValue]) -> dict[str, JsonValue]:
             if disposition == "skipped" and simfile_id not in set(normalized_exclude):
                 raise StrictJsonError("skipped item requires explicit filter exclusion")
         item_rows.append(raw_item)
+    if "prepared_input_manifest_sha256" in snapshot:
+        _require_hash(snapshot["prepared_input_manifest_sha256"], "prepared_input_manifest_sha256")
+        if item_ids != set(normalized_include):
+            raise StrictJsonError("prepared run items must match the selected membership")
+        config = snapshot.get("inference_config")
+        if not isinstance(config, dict) or (
+            config.get("input_view_id") != snapshot.get("input_view_id")
+            or inference_config_sha256(config) != snapshot.get("inference_config_sha256")
+        ):
+            raise StrictJsonError("prepared run inference configuration disagrees with header")
     item_rows.sort(key=lambda item: int(item["simfile_id"]))
     snapshot["items"] = item_rows
 
@@ -939,7 +981,7 @@ def _cohort_item_from_run_row(
             if not prediction_artifact_matches_run_row(
                 prediction,
                 row,
-                expected_input_view_id=OAF_FULL_MIX_INPUT_VIEW_ID,
+                expected_input_view_id=identity.input_view_id,
             ):
                 return cohort_item_without_prediction(
                     identity,
@@ -1067,7 +1109,7 @@ def _build_run_header(
         "adapter_revision": OAF_ADAPTER_REVISION,
         "inference_config": dict(inference_config),
         "inference_config_sha256": inference_config_sha,
-        "input_view_id": OAF_FULL_MIX_INPUT_VIEW_ID,
+        "input_view_id": inference_config["input_view_id"],
         "canonicalization_revision": OAF_CANONICALIZATION_REVISION,
         "crux_commit": request.crux_commit,
         "include_simfile_ids": list(request.include_simfile_ids),
@@ -1215,11 +1257,36 @@ def run_oaf_corpus(
         reference_manifest = load_reference_set_manifest(request.reference_manifest_path)
         timing_manifest = load_reference_timing_manifest(request.timing_manifest_path)
         loaded_ids = {row.view.simfile_id for row in reference_manifest.rows}
+        prepared = (
+            load_prepared_input_manifest(request.prepared_input_manifest_path)
+            if request.prepared_input_manifest_path is not None
+            else None
+        )
+        prepared_rows = {} if prepared is None else {row.simfile_id: row for row in prepared.rows}
+        if prepared is not None and (
+            prepared.reference_manifest_sha256 != reference_manifest.manifest_sha256
+            or prepared.timing_manifest_sha256 != timing_manifest.manifest_sha256
+            or not prepared_rows.keys() <= loaded_ids
+        ):
+            raise ValueError(
+                "prepared input manifest disagrees with the reference or timing manifest"
+            )
         include_ids, exclude_ids = _validate_scope(
             request.include_simfile_ids,
             request.exclude_simfile_ids,
-            loaded_ids,
+            loaded_ids if prepared is None else prepared_rows.keys(),
         )
+        if prepared is not None:
+            if not include_ids:
+                include_ids = tuple(sorted(prepared_rows.keys() - set(exclude_ids)))
+            selected = set(include_ids)
+            reference_manifest = replace(
+                reference_manifest,
+                rows=tuple(
+                    row for row in reference_manifest.rows if row.view.simfile_id in selected
+                ),
+            )
+        input_view_id = FULL_MIX_INPUT_VIEW_ID if prepared is None else prepared.input_view_id
         mappings = preflight_reference_mappings(
             reference_manifest,
             timing_manifest,
@@ -1253,6 +1320,8 @@ def run_oaf_corpus(
             descriptor,
             model_lock_sha,
             runtime_sha256=None if runtime is None else runtime.sha256,
+            input_view_id=input_view_id,
+            separator_lock_sha256=None if prepared is None else prepared.separator_lock_sha256,
         )
         config_sha = inference_config_sha256(inference_payload)
         run_id = build_run_id(
@@ -1264,6 +1333,8 @@ def run_oaf_corpus(
             config_sha,
             include_ids,
             exclude_ids,
+            input_view_id=input_view_id,
+            prepared_input_manifest_sha256=None if prepared is None else prepared.sha256,
         )
     except (OSError, RuntimeError, TypeError, ValueError, StrictJsonError) as error:
         return _fatal_outcome(failure_code="preflight_failed", failure_detail=error)
@@ -1273,6 +1344,15 @@ def run_oaf_corpus(
     reports_path = run_dir / "reports"
     input_root = run_dir / "inputs"
     try:
+        if prepared is not None:
+            temporary_root = input_root.resolve()
+            for shared_root in (prepared.path.parent.resolve(), request.cache_dir.resolve()):
+                if temporary_root.is_relative_to(shared_root) or shared_root.is_relative_to(
+                    temporary_root
+                ):
+                    raise ValueError(
+                        "runner temporary directory overlaps shared prepared inputs or cache"
+                    )
         started_at = _timestamp(clock())
     except (OSError, TypeError, ValueError, RuntimeError):
         return _fatal_outcome()
@@ -1288,6 +1368,9 @@ def run_oaf_corpus(
         run_id=run_id,
         started_at=started_at,
     )
+    if prepared is not None:
+        header["include_simfile_ids"] = list(include_ids)
+        header["prepared_input_manifest_sha256"] = prepared.sha256
     if runtime is not None:
         header["runtime_identity"] = runtime.identity
 
@@ -1297,6 +1380,20 @@ def run_oaf_corpus(
             prior_snapshot = parse_oaf_corpus_run(
                 read_regular_file_no_follow(run_path), expected_run_id=run_id
             )
+            if prepared is not None or "prepared_input_manifest_sha256" in prior_snapshot:
+                for field in (
+                    "prepared_input_manifest_sha256",
+                    "input_view_id",
+                    "inference_config",
+                    "inference_config_sha256",
+                    "reference_manifest_sha256",
+                    "reference_timing_manifest_sha256",
+                    "include_simfile_ids",
+                    "exclude_simfile_ids",
+                    "runtime_identity",
+                ):
+                    if prior_snapshot.get(field) != header.get(field):
+                        raise ValueError(f"prepared run snapshot identity mismatch in {field}")
             prior_items = prior_snapshot.get("items", [])
             if isinstance(prior_items, list):
                 resume_rows = {
@@ -1319,10 +1416,28 @@ def run_oaf_corpus(
             if include_set and simfile_id not in include_set:
                 continue
             row = _snapshot_item(loaded)
+            prior = resume_rows.get(simfile_id, {})
+            if prepared is not None and "prediction_artifact_sha256" in prior:
+                # Even the initial pending checkpoint must keep the known digest:
+                # an interrupted retry cannot attest a different restored artifact.
+                for field in (
+                    "source_audio_id",
+                    "source_audio_sha256",
+                    "input_view_id",
+                    "input_audio_sha256",
+                    "prediction_path",
+                    "prediction_artifact_sha256",
+                    "wall_time_sec",
+                    "rtf",
+                ):
+                    if field in prior:
+                        row[field] = prior[field]
             state = _OafExecutionState(loaded, mappings.get(simfile_id), row)
             states.append(state)
             if simfile_id in set(exclude_ids):
                 _set_skipped(row)
+            elif prepared is not None and prepared_rows[simfile_id].failure_code is not None:
+                _set_failed(row, "prepared_input_failed", prepared_rows[simfile_id].failure_code)
             elif loaded.view.eligibility_status != "eligible":
                 _set_quarantined(row)
 
@@ -1427,12 +1542,19 @@ def run_oaf_corpus(
                     break
                 continue
             try:
-                audio = _materialize_oaf_full_mix(
-                    state.source,
-                    canonical_path,
-                    input_root=input_root,
-                    config=config,
-                )
+                if prepared is None:
+                    audio = _materialize_oaf_full_mix(
+                        state.source, canonical_path, input_root=input_root, config=config
+                    )
+                else:
+                    audio = materialize_prepared_audio(
+                        prepared,
+                        prepared_rows[state.loaded.view.simfile_id],
+                        state.source,
+                        canonical_path,
+                        cache_dir=request.cache_dir,
+                        max_input_audio_frames=config.max_input_audio_frames,
+                    )
             except (OSError, RuntimeError, TypeError, ValueError) as error:
                 _set_failed(item, "canonical_input_failed", error)
                 _remove_temporary_input(canonical_path, input_root)
@@ -1473,18 +1595,18 @@ def run_oaf_corpus(
                         )
                         continue
                     prior_row = resume_rows.get(state.loaded.view.simfile_id) or {}
+                    evidence_fields = (
+                        ("prediction_artifact_sha256",)
+                        if prepared is not None
+                        else ("prediction_path", "prediction_artifact_sha256", "input_audio_sha256")
+                    )
                     has_persisted_artifact_evidence = any(
-                        field in prior_row
-                        for field in (
-                            "prediction_path",
-                            "prediction_artifact_sha256",
-                            "input_audio_sha256",
-                        )
+                        field in prior_row for field in evidence_fields
                     )
                     artifact_matches_run_row = prediction_artifact_matches_run_row(
                         artifact,
                         prior_row,
-                        expected_input_view_id=OAF_FULL_MIX_INPUT_VIEW_ID,
+                        expected_input_view_id=input_view_id,
                     )
                     if has_persisted_artifact_evidence and not artifact_matches_run_row:
                         _set_failed(
@@ -1508,7 +1630,11 @@ def run_oaf_corpus(
                         )
                         continue
                     for timing_field in ("wall_time_sec", "rtf"):
-                        timing_value = prior_row.get(timing_field)
+                        timing_value = (
+                            prior_row.get(timing_field)
+                            if prepared is None or artifact_matches_run_row
+                            else None
+                        )
                         if (
                             isinstance(timing_value, (int, float, Decimal))
                             and not isinstance(timing_value, bool)
@@ -1647,7 +1773,9 @@ def run_oaf_corpus(
         (state.snapshot for state in states),
         eligible_audio_durations=tuple(
             state.source.duration_sec if state.source is not None else None
-            for state in eligible_states
+            for state in states
+            if state.loaded.view.eligibility_status == "eligible"
+            and state.snapshot.get("execution_disposition") != "skipped"
         ),
     )
     try:

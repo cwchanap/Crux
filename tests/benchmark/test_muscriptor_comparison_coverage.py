@@ -14,6 +14,7 @@ from src.benchmark.backend_identity import (
     strict_json_loads,
 )
 from src.benchmark.cohort_scoring import SCORING_VERSION
+from src.benchmark.input_view import FULL_MIX_INPUT_VIEW_ID
 from src.benchmark.muscriptor_comparison import (
     ComparisonIntegrityError,
     ComparisonOutcome,
@@ -24,7 +25,6 @@ from src.benchmark.muscriptor_comparison import (
     _load_evidence,
     _markdown_metric,
     _metric_delta,
-    _pairable_ids,
     _paired_class_rows,
     _paired_song_rows,
     _parse_class_rows,
@@ -38,7 +38,6 @@ from src.benchmark.muscriptor_comparison import (
     _parse_song_rows,
     _read_csv,
     _report_identity_from_snapshot,
-    _Reports,
     _RunEvidence,
     _RunIdentity,
     _RunItem,
@@ -76,7 +75,7 @@ _MODEL_LOCK = "e" * 64
 _COHORT = "oaf-run"
 _MODEL = "oaf-model"
 _MAP = "oaf-map"
-_VIEW = "crux.full-mix/v1"
+_VIEW = FULL_MIX_INPUT_VIEW_ID
 
 
 @pytest.fixture
@@ -327,10 +326,10 @@ def test_load_reviewed_subset_manifest_delegates(
 
 
 def test_comparison_request_rejects_non_path_fields(tmp_path: Path) -> None:
-    with pytest.raises(TypeError, match="oaf_run_path must be a Path"):
+    with pytest.raises(TypeError, match="left_run_path must be a Path"):
         ComparisonRequest(
-            oaf_run_path="not-a-path",  # type: ignore[arg-type]
-            muscriptor_run_path=tmp_path,
+            left_run_path="not-a-path",  # type: ignore[arg-type]
+            right_run_path=tmp_path,
             reference_manifest_path=tmp_path,
             timing_manifest_path=tmp_path,
             output_dir=tmp_path,
@@ -340,8 +339,8 @@ def test_comparison_request_rejects_non_path_fields(tmp_path: Path) -> None:
 def test_comparison_request_rejects_non_path_subset(tmp_path: Path) -> None:
     with pytest.raises(TypeError, match="subset_manifest_path must be a Path or None"):
         ComparisonRequest(
-            oaf_run_path=tmp_path,
-            muscriptor_run_path=tmp_path,
+            left_run_path=tmp_path,
+            right_run_path=tmp_path,
             reference_manifest_path=tmp_path,
             timing_manifest_path=tmp_path,
             output_dir=tmp_path,
@@ -780,7 +779,7 @@ def _evidence(**identity_overrides: object) -> _RunEvidence:
     return _RunEvidence(
         identity=_identity(**identity_overrides),
         items={},
-        reports=_Reports({}, {}, {}),
+        reports=SimpleNamespace(items=(), songs=(), classes=()),
         snapshot={},
     )
 
@@ -868,7 +867,7 @@ def test_subset_ids_rejects_absent_member(tmp_path: Path, monkeypatch: pytest.Mo
     evidence = _RunEvidence(
         identity=_identity(),
         items={"1": _RunItem("1", "success", _REF_SHA, _REF_SHA)},
-        reports=_Reports({}, {}, {}),
+        reports=SimpleNamespace(items=(), songs=(), classes=()),
         snapshot={},
     )
     with pytest.raises(ComparisonIntegrityError, match="member is absent"):
@@ -879,16 +878,16 @@ def test_pairable_ids_counts_source_audio_mismatch() -> None:
     oaf = _RunEvidence(
         identity=_identity(),
         items={"1": _RunItem("1", "success", "a" * 64, "c" * 64)},
-        reports=_Reports({}, {}, {}),
+        reports=SimpleNamespace(items=(), songs=(), classes=()),
         snapshot={},
     )
     muscriptor = _RunEvidence(
         identity=_identity(),
         items={"1": _RunItem("1", "success", "b" * 64, "c" * 64)},
-        reports=_Reports({}, {}, {}),
+        reports=SimpleNamespace(items=(), songs=(), classes=()),
         snapshot={},
     )
-    pairable, exclusions = _pairable_ids(oaf, muscriptor, None)
+    pairable, exclusions = pairable_success_ids(oaf, muscriptor, None)
     assert pairable == set()
     assert exclusions["source_audio_mismatch"] == 1
 
@@ -983,14 +982,16 @@ def test_shared_summary_parameterizes_schema_identity_and_labels() -> None:
         None,
         None,
         schema="crux.oaf-separation-comparison/v1",
-        identity={"input_views": {"full_mix": "crux.full-mix/v1", "spleeter": "crux.spleeter/v1"}},
+        identity={
+            "input_views": {"full_mix": FULL_MIX_INPUT_VIEW_ID, "spleeter": "crux.spleeter/v1"}
+        },
         left_label="full_mix",
         right_label="spleeter",
     )
 
     assert summary["schema"] == "crux.oaf-separation-comparison/v1"
     assert summary["identity"] == {
-        "input_views": {"full_mix": "crux.full-mix/v1", "spleeter": "crux.spleeter/v1"}
+        "input_views": {"full_mix": FULL_MIX_INPUT_VIEW_ID, "spleeter": "crux.spleeter/v1"}
     }
     assert set(summary["models"]) == {"full_mix", "spleeter"}
 
@@ -1131,15 +1132,10 @@ def test_paired_class_rows_accepts_muscriptor_one_sided_prediction_row() -> None
     }
 
 
-def test_compare_oaf_muscriptor_counts_one_sided_prediction_row_through_adapter(
+def test_compare_oaf_muscriptor_counts_one_sided_prediction_class_from_reports(
     tmp_path: Path, manifest_loaders
 ) -> None:
-    # Regression for HPA-305: a one-sided prediction-only class row must survive
-    # the _load_evidence() PublishedClassRow -> _ClassRow adapter (which previously
-    # dropped tp/fp/fn) and be counted as an exclusion, not rejected for missing
-    # true_positives by _validate_one_sided_support_identity. Unlike the helper
-    # test above, this exercises the production down-conversion in _load_evidence()
-    # via a real published report fixture on disk.
+    # A published prediction-only class retains its TP/FP/FN through the join.
     oaf_root = tmp_path / "oaf"
     muscriptor_root = tmp_path / "muscriptor"
     oaf = _write_run(
@@ -1170,8 +1166,8 @@ def test_compare_oaf_muscriptor_counts_one_sided_prediction_row_through_adapter(
     _add_one_sided_prediction_class(oaf_root, common_class="ride", prediction_support=2)
 
     request = ComparisonRequest(
-        oaf_run_path=oaf,
-        muscriptor_run_path=muscriptor,
+        left_run_path=oaf,
+        right_run_path=muscriptor,
         reference_manifest_path=tmp_path / "hpa324.jsonl",
         timing_manifest_path=tmp_path / "hpa323.jsonl",
         output_dir=tmp_path / "comparison",
@@ -1219,8 +1215,8 @@ def test_compare_wraps_os_error_as_integrity_error(tmp_path: Path, manifest_load
     blocker = tmp_path / "blocker"
     blocker.write_text("blocks", encoding="utf-8")
     request = ComparisonRequest(
-        oaf_run_path=oaf,
-        muscriptor_run_path=muscriptor,
+        left_run_path=oaf,
+        right_run_path=muscriptor,
         reference_manifest_path=tmp_path / "hpa324.jsonl",
         timing_manifest_path=tmp_path / "hpa323.jsonl",
         output_dir=blocker / "comparison",

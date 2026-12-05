@@ -239,3 +239,54 @@ server) requires environment changes only: point `MLFLOW_TRACKING_URI`,
 and rerun the publish commands. No code or report changes are involved, and
 the old server's runs can simply be abandoned or rebuilt from canonical
 reports.
+
+## Fixed-candidate stem pilot
+
+Publish each terminal cohort independently after the comparator has reconciled
+its reports with its final snapshot. Both complete and terminal partial cohorts
+retain their full populations, including failed items.
+
+```bash
+crux benchmark publish-mlflow-cohort --reports "$REPORTS" --scope pilot \
+  --pilot-scope-sha256 e215d8070d38b325b66a6dbaccbfbbe291c965eb683e6922b4692574ef06f666 \
+  --experiment crux-benchmark
+
+crux benchmark publish-stem-pilot-summary --comparison-root "$COMPARISONS" \
+  --prepared-root "$PREPARED" --experiment crux-benchmark
+```
+
+Set `MLFLOW_TRACKING_URI=https://dagshub.com/cwchanap/Crux.mlflow` for this
+pilot. Filter by `crux.pilot_scope_sha256` to see the grouped runs. Supply
+the grouping hash on the first cohort publication. Adding, changing or removing
+it later conflicts with the finished run because it changes the fingerprint
+under the same cohort search key.
+
+The comparison root holds seven directories named `<left>_vs_<right>`. The
+six labels combine `oaf` or `muscriptor` with `_full_mix`, `_spleeter` or
+`_htdemucs`. Within each model, full mix is on the left of each separator
+comparison. Within each view, OaF is on the left of MuScriptor. The prepared
+root contains the three finalized per-view manifests and progress sidecars.
+
+The summary uploads 28 comparison files under distinct pair-prefixed names,
+the three prepared manifests, their three finalized metrics sidecars and
+`stem-pilot-summary.json`. It records the six cohort IDs, snapshot hashes,
+paired populations, decision counts, pooled metrics and measured costs.
+Shared separation costs are measured once per view. Each pipeline also
+reports its model timing with the observed separator cost for its view.
+Cold timing coverage and cache-hit counts accompany those totals. All
+measurements describe agreement with frozen authored charts for
+`fixed_candidates_not_listening_reviewed`.
+
+Summary lookup uses `crux.comparison_id`, projection version, scope and
+`crux.record_type=paired_summary`. A new final snapshot or preparation
+metrics digest gives a new comparison identity. Other changes to uploaded
+bytes under an existing finished identity yield `run_conflict`. Keep the
+source evidence frozen while regenerating and publishing. For remote signoff,
+download the artifacts and compare digests for all seven runs, then repeat
+publication and check that all seven completed run IDs match.
+
+The notebook can retain a `pipeline-metrics.json` file in the comparison
+root. When present it is the 36th summary artifact. It binds the original
+end-to-end wall time for each of the six pipelines to that pipeline's final
+snapshot digest and includes separate scoring wall time where measured.
+Regenerate comparisons from the retained timings to reproduce the projection.

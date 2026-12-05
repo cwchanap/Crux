@@ -1,6 +1,37 @@
-# Colab stem benchmark feasibility
+# Managed Colab stem benchmark
 
-[PR #40](https://github.com/cwchanap/Crux/pull/40) starts with three fresh full-mix controls per model and one real run per separator. The [Colab notebook](../../notebooks/stem_benchmark_colab.ipynb) pins the source revision, stages and verifies reference evidence, retrieves the selected audio, runs the existing controls, and provides Drive and DagsHub probes. See the [implementation plan](../superpowers/plans/2026-12-03-colab-stem-benchmark.md#task-0--prove-colab-feasibility-before-package-changes) for the full spike.
+Run the first-three integration and final 30-candidate pilot from the same immutable implementation checkout. All transcription, separation, scoring and publication commands execute on managed Colab. The pilot measures agreement with the fixed authored charts pending listening review. Label results `pilot` and `fixed_candidates_not_listening_reviewed`. The historical feasibility measurements appear below. [Colab notebook](../../notebooks/stem_benchmark_colab.ipynb) · [Experiment design](../superpowers/specs/2026-12-03-colab-stem-benchmark-design.md)
+
+## Launch and data handoff
+
+Keep a single active writer for the revision's Drive directory. Set `CRUX_PILOT_REVISION` to the full 40-character implementation commit tested by the job. The notebook checks out that SHA, verifies it and rejects tracked worktree changes. Set `CRUX_PILOT_PHASE` and `CRUX_PILOT_STAGE` for each job below. Mount an authorized My Drive at `/content/drive` before starting the shared setup. A missing mount blocks the pilot. The setup checks an actual filesystem mount before writing to it.
+
+| Order | Stage | Phase | Cells to run after shared setup |
+| --- | --- | --- | --- |
+| 1 | `integration` | `gpu` | Verify the locked CUDA MuScriptor checkpoint and separator environments. Prepare the first three ranks, establish the handoff, run the controlled interruption and restore, execute the three MuScriptor views, then close the phase. Set `CRUX_RECOVERY_DRILL=1` on this job. |
+| 2 | `integration` | `cpu` | Restore the dataset and GPU records, build and verify the OaF worker, validate the transferred views, execute the three OaF cohorts, validate all six three-ID snapshots and reports, then close the phase. |
+| 3 | `final` | `gpu` | Restore the six-cohort integration gate, preflight all 30 sources and both attestation pairs, prepare full mix and both stems, execute the three MuScriptor cohorts, then close the phase. |
+| 4 | `final` | `cpu` | Restore the final GPU handoff. Execute all three OaF cohorts back-to-back. Reconcile the six cohorts, compute seven comparisons, publish and read back all seven MLflow runs twice, run the repository checks and close the phase. |
+
+The CPU and GPU sections guard against running on the wrong accelerator. The integration phase calls `prepare-stem-pilot-inputs --limit 3`. The final phase uses the full ranked scope. The preparation CLI writes separate work roots for integration and final at `pilot/<revision>/<stage>/prepared/<lock-set-digest>/`. Both models use the same prepared manifests and canonical bytes. All three views and both stages share one prediction root per model at `runs/{oaf,muscriptor}/`. Each CLI closes its model process before the next starts. The CUDA worker uses the committed MuScriptor medium lock, float32 and its CC BY-NC 4.0 checkpoint. The CPU worker runs CPython 3.11.17 with TensorFlow 2.15.1.
+
+On replacement GPU VMs the notebook rebuilds the two separator environments at the same paths. It checks the retained pair first. If the interpreter or environment fingerprint differs, it freezes a candidate pair in a fresh directory, compares the dependencies, model files, policy and command against the original pair, and requires a successful attestation. Fresh preparation runs under the new lock set, including the entire 30-song view in the final stage. The notebook retains the old evidence. Failed attestation, a missing companion, or a change to weights, config, platform or declared dependencies blocks execution. A replacement CPU runtime must produce a consistent three-view OaF set. Re-execute its three commands together and verify their actual runtime hashes.
+
+## Sync, interruption and recovery
+
+Work files live on the VM under `/content/crux-stem-pilot`. The checked background thread copies `evidence`, `source-cache`, `runs`, `pilot` and `model-cache` with `rsync -a` approximately every two minutes to `MyDrive/crux-stem-pilot/<revision>/`. Each completed stage performs a foreground sync. The close cell stops and joins the background worker and requires one final successful copy. Run that cell before releasing the session, including after an interrupted stage. Read any reported sync error before continuing. Restore from the last successful copy to the same relative paths on the new VM. A file written after a sync may be recomputed. A malformed snapshot or corrupt present prediction must be recopied from verified evidence before it can be reused.
+
+The integration GPU drill stops a live HTDemucs-input MuScriptor process after an inferred song and before all requests have completed. It hashes the retained predictions, checks the Drive sync, moves VM-local data directories aside, restores to fresh data directories, and verifies the hashes again. The normal three-view runner then requires the retained songs to report `resumed` with the same artifact hashes. The process evidence and revalidated item IDs are retained in `pilot/<revision>/integration/interrupt-restore.json`. All working directories remain on the VM throughout inference. The historical 94-byte Drive probe below is separate from this live-inference check.
+
+## Terminal evidence and publication
+
+For each corpus command, the notebook accepts only exit 0 with `complete` or exit 1 with terminal `partial`. It requires exactly the selected IDs, a disposition for every row, the prepared and reference/timing digests, and report population/status/count reconciliation. A partial run has no completed timestamp. A preparation failure remains a failed row. The CLI process timer covers materialization, inference or reuse, scoring and report writes. Historical cold inference measurements come from `inferred` rows. A cross-run cache hit may lack the original timing. Scoring-only wall time is recorded as unavailable. The execution directories archive each invocation and its snapshot before a later resume can change the working copy.
+
+Seven `compare-oaf-muscriptor` calls receive the original `--scope`. Four compare each model's full mix with each stem. Three compare both models on the same view. A zero intersection blocks summary publication. Only the frozen decision rule governs expansion: at least 24 candidates with defined raw ±50 ms F1, at least +0.02 absolute pooled F1 on that set and wins on at least 60% of those songs. Report all four decisions and costs. Any expansion needs a separate study.
+
+The notebook publishes six grouped cohorts and one summary to the Crux DagsHub experiment. Its summary projection stages all 28 comparison artifacts under unique basenames, the six preparation manifests and sidecars, pipeline timings and the machine-generated summary. For each pass the notebook independently calls `MlflowClient.get_run`, verifies finished state, experiment, tags, counts and projected metrics, and downloads every expected artifact for a SHA-256 match. It rebuilds all seven comparisons, repeats publication and requires the same seven run IDs. To retry only publication after an upload failure, restore the healthy evidence, run the shared setup and envelope-validation cell, then run the comparison and publication cells. The code reads the six saved records directly. Keep the publication cell's elapsed time and the returned IDs in the measured findings. [DagsHub experiment](https://dagshub.com/cwchanap/Crux.mlflow)
+
+Capture the completed CPU and GPU stages and the DagsHub six model/input labels and comparison summary through MCP. Link the retained evidence, screenshots, seven run URLs, readback outcome, primary and supporting scores, measured costs, four decisions and limitations in the findings once measurements exist.
 
 ## Evidence and access
 
@@ -8,11 +39,11 @@
 | --- | --- |
 | Ranked `scope.json` | Recovered byte-for-byte from the PR #39 generation command and the archived candidate CSV. Upload it to `/content/crux-stem-pilot/evidence/scope.json` with the Colab CLI, or point `RETAINED_SCOPE` to a copy in Drive. The notebook checks the original SHA-256. |
 | Reference and timing manifests | Drive `MyDrive/crux-hpa86/artifacts`, under `reference-set/manifests` and `reference-timing/manifests`. Their SHA-256 values match the frozen anchors. Drive lists the 180 corresponding event bodies under `reference-timing/events`. |
-| Three source recordings | The retained Drive cache lacks these source bodies. The notebook uses the verified timing rows to request their exact R2 keys and verify their canonical source digests in the VM-local cache. |
+| Source recordings | Stage the source cache from the retained evidence, or let the notebook recover the exact R2 keys from the verified timing rows. The integration uses the first three ranks. The final stage verifies all 30 sources. |
 
-The recovered scope contains ranks 135, 276, and 85 in that order. Both its cohort ID and its SHA-256 match the original. The SHA-256 is `e215d8070d38b325b66a6dbaccbfbbe291c965eb683e6922b4692574ef06f666`. The [September findings](2026-08-24-drum-transcription-findings.md#reproducibility) record its expected path and digest.
+The first three ranked simfile IDs are 135, 276, and 85. Both its cohort ID and its SHA-256 match the original. The SHA-256 is `e215d8070d38b325b66a6dbaccbfbbe291c965eb683e6922b4692574ef06f666`. The [September findings](2026-08-24-drum-transcription-findings.md#reproducibility) record its expected path and digest.
 
-Use managed Colab CPU and CUDA runtimes with access to the retained Drive evidence. Grant this notebook access to `CRUX_R2_ENDPOINT_URL`, `AWS_ACCESS_KEY_ID`, and `AWS_SECRET_ACCESS_KEY` in Colab Secrets. Add `HF_TOKEN` for the GPU phase and `MLFLOW_TRACKING_USERNAME` and `MLFLOW_TRACKING_PASSWORD` for the DagsHub check. For temporary R2 credentials, grant access to `AWS_SESSION_TOKEN` and set `USE_AWS_SESSION_TOKEN = True`. The probes write a small marker in a fresh Drive directory and one labeled setup run in the existing `crux-benchmark` experiment.
+Use managed Colab CPU and CUDA runtimes with access to the retained Drive evidence. Grant this notebook access to `CRUX_R2_ENDPOINT_URL`, `AWS_ACCESS_KEY_ID`, and `AWS_SECRET_ACCESS_KEY` in Colab Secrets. Add `HF_TOKEN` for the GPU phase and `MLFLOW_TRACKING_USERNAME` and `MLFLOW_TRACKING_PASSWORD` for the DagsHub check. For temporary R2 credentials, grant access to `AWS_SESSION_TOKEN` and set `USE_AWS_SESSION_TOKEN = True`. Use the staged-cache option when all selected objects and their cache index already exist. Publication uses the project DagsHub tracking endpoint and the `crux-benchmark` experiment.
 
 ## Recover the fixed scope
 
@@ -64,16 +95,9 @@ else:
         stream.write(output)
 ```
 
-## Run the spike
+## Preparing the historical separator inputs
 
-1. Run the shared cells with `PHASE = "cpu"` on managed CPU Colab and run the OaF cell. The notebook validates the CLI outcome, run snapshot, and reports. It copies them to `crux-stem-pilot/feasibility/oaf` when Drive is mounted.
-2. Run the shared cells with `PHASE = "gpu"` on managed CUDA Colab and run the MuScriptor cell. The validated MuScriptor run snapshot includes memory observations. With Drive mounted, the notebook copies the results to `crux-stem-pilot/feasibility/muscriptor`.
-3. In the GPU phase, provision isolated Spleeter 2.4.2 and Demucs 4.1.0 environments and verify their model roots. Record the exact Python patch versions and interpreter paths. Freeze each working runtime with `freeze-separator-runtime`, retain `model.json` beside `environment.json`, and recreate the venv at the same path from its hash-pinned lock. Use `attest_separator_runtime` with the original pair, then run that separator on the first-ranked source. Record lock identity, QC, wall time, and disk use.
-4. Run the Drive round-trip cell and the DagsHub setup cell once. Save the probe ID and setup run ID with the spike evidence.
-
-Retain a partial control only when the runner has at least one success and the validated snapshot and reports account for all three IDs. The notebook preserves CLI stdout and process status under the VM-local model output root if validation fails.
-
-The historical lock files document expected separator weights and upstream revisions. Use these for weight verification when provisioning the new Colab environments. Freeze fresh attestation pairs on Colab. [Spleeter model payload](https://github.com/cwchanap/Crux/blob/00a887b/runtime/separators/spleeter/model.json) · [HTDemucs model payload](https://github.com/cwchanap/Crux/blob/00a887b/runtime/separators/htdemucs/model.json)
+Stage each Task 0 `model.json` and its sibling `environment.json` in `/content/crux-stem-pilot/evidence/separators/{htdemucs,spleeter}/`. Stage the matching weights under `/content/crux-stem-pilot/model-cache/{htdemucs,spleeter}/`. The retained pairs are in `artifacts/benchmark/hpa-319/september/separators/<family>/` in the original evidence workspace. The dependency locks are tracked in the implementation checkout. The notebook verifies both historical lock digests, re-attests each pair and checks CUDA visibility on both interpreters before preparing a view.
 
 ## Separator environment checks
 
@@ -84,7 +108,7 @@ Both separator environments were installed from hash-pinned wheels on a managed 
 | HTDemucs 4.1.0 | `/content/crux-stem-pilot/venvs/htdemucs` | `f77581b9999a1a2df3a0b76b237d047bd7f4fb38a3bf8fffdccb2b2387a5e6b6` | `756c26f2c2db5743db9899ba370fc9b3a2c7a5c260d9060a0a8bd3049207ec1a` |
 | Spleeter 2.4.2 | `/content/crux-stem-pilot/venvs/spleeter` | `56d9b66cb69f84b72f0acfa2af4d820247eb0f2aec2fcb2f7d08d5b30a2317ec` | `686e34c799ec99c1c497c197ea478b285d0b4cf51c88a5ffd65c709aafb1eff6` |
 
-The spike pins the benchmark package at `6ee3cdb`. To reproduce its environments, create the two `runtime/separators/<family>` directories in the Colab checkout and upload the [HTDemucs lock](../../runtime/separators/htdemucs/requirements.lock) and [Spleeter lock](../../runtime/separators/spleeter/requirements.lock) into the matching paths. `colab upload -s SESSION LOCAL_FILE REMOTE_FILE` can stage both files in the checkout under `/content/crux-stem-pilot/Crux`. From that checkout, run the following for each family. Copying the interpreter keeps the executable inside the venv when the freezer resolves its path.
+The historical spike used source revision `6ee3cdb`. Use the notebook's pinned implementation checkout for the experiment. From that checkout, run the following for each family. Copying the interpreter keeps the executable inside the venv when the freezer resolves its path.
 
 ```bash
 uv python install 3.11.17
@@ -135,7 +159,7 @@ The CLI can also upload the hash-verified scope, reference evidence, and source 
 
 `google.colab.userdata.get` requires the Colab notebook UI. Verify access to the required Colab Secrets on the runtime before running the credentialed cells. Keep secret values out of CLI arguments and logs. [Colab Secrets API](https://github.com/googlecolab/colabtools/blob/main/google/colab/userdata.py)
 
-## Current status
+## Measured Task 0 feasibility evidence
 
 The retained manifest checksums and the 180 timing event paths were verified through the Drive connector. The original scope was recovered from the PR #39 chat and verified byte-for-byte. The Cloud environment reports unrestricted outbound access.
 
@@ -157,5 +181,3 @@ The Drive and R2 inputs and the Hugging Face checkpoint were staged through scop
 The operator authorized a temporary My Drive mount from SSH for the CPU restore test. `rsync -a` copied a 94-byte marker from VM-local storage to Drive and restored it into a clean VM-local directory. All three SHA-256 values were `65b96c2a64382a6c37b8e948e4cc792557eb8da726fda60202428bcee8ee38e8`. Drive's stored checksum matched after Colab released the runtime. The verified receipt is `artifacts/benchmark/hpa-319/september/drive-restore/dc66112c3834497bb52e12c038d7fe29.json`.
 
 A managed Colab CPU runtime created DagsHub setup run `3efd101f50234c0a92eee8c8f6378df8` in `crux-benchmark` with `crux.record_type=colab_feasibility_setup`. It uploaded a 154-byte `probe.json`, verified the downloaded bytes at SHA-256 `aed7baee30209056244dfcfec223a0cd315cf9d3500b5019433b8b5ebd3b6019`, and read back `FINISHED` and the expected tags. The receipt is `artifacts/benchmark/hpa-319/september/dagshub-setup/7c1a33c60314440c82b4cdea251024ea.json`. The Cloud credential bindings reached the temporary Colab process through a masked kernel input request. The check sent authenticated MLflow requests only to the Crux DagsHub endpoint.
-
-To repeat the setup probe in the notebook, grant it access to `MLFLOW_TRACKING_USERNAME` and `MLFLOW_TRACKING_PASSWORD` in Colab Secrets. The password is a DagsHub access token. Run **Configure the pinned checkout and evidence locations**, **Check out the spike revision and install the locked project**, and **Write a labeled DagsHub setup run and verify remote readback**. The probe uses a temporary VM-local marker and prints the finished run ID and artifact SHA-256. [DagsHub authentication guide](https://dagshub.com/docs/integration_guide/mlflow_tracking/#manual-configuration)

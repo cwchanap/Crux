@@ -23,7 +23,13 @@ from typing import TYPE_CHECKING, Literal, TypeAlias, TypeVar, get_args
 from urllib.parse import urlsplit
 
 from src.benchmark.artifact_io import PublishedArtifact, read_regular_file_no_follow
-from src.benchmark.backend_identity import JsonValue, canonical_json_bytes, sha256_hex
+from src.benchmark.backend_identity import (
+    JsonValue,
+    StrictJsonError,
+    canonical_json_bytes,
+    require_sha256,
+    sha256_hex,
+)
 from src.benchmark.cohort_scoring import CohortIdentity, PopulationSummary
 from src.benchmark.reports import (
     PublishedAggregate,
@@ -58,6 +64,12 @@ MlflowMetricValue: TypeAlias = int | Decimal
 
 _FINGERPRINT_TAG = "crux.projection_sha256"
 _SEARCH_TAG_KEYS = ("crux.cohort_id", "crux.projection_version", "crux.scope")
+SUMMARY_SEARCH_TAG_KEYS = (
+    "crux.comparison_id",
+    "crux.projection_version",
+    "crux.scope",
+    "crux.record_type",
+)
 _DISTRIBUTION_STATS = ("minimum", "p10", "p25", "median", "p75", "p90", "maximum")
 
 
@@ -73,6 +85,7 @@ class MlflowProjection:
     tags: Mapping[str, str]
     metrics: Mapping[str, MlflowMetricValue]
     artifacts: tuple[PublishedArtifact, ...]
+    search_tag_keys: tuple[str, ...] = _SEARCH_TAG_KEYS
 
 
 def _view_suffix(tolerance_ms: int, mode: str) -> str:
@@ -183,6 +196,7 @@ def build_mlflow_projection(
     report_dir: Path,
     *,
     scope: MlflowScope,
+    pilot_scope_sha256: str | None = None,
 ) -> MlflowProjection:
     """Project one validated cohort report into deterministic MLflow data."""
     if not isinstance(reports, PublishedCohortReports):
@@ -200,15 +214,32 @@ def build_mlflow_projection(
 
     artifacts = _read_report_artifacts(report_dir)
     base_tags = _identity_tags(reports.identity, scope)
-    if any("'" in base_tags[name] for name in _SEARCH_TAG_KEYS):
-        raise MlflowProjectionError("search identity contains an unrepresentable quote")
+    if pilot_scope_sha256 is not None:
+        if scope != "pilot":
+            raise MlflowProjectionError("pilot grouping requires pilot scope")
+        try:
+            base_tags["crux.pilot_scope_sha256"] = require_sha256(pilot_scope_sha256, "pilot scope")
+        except StrictJsonError as error:
+            raise MlflowProjectionError("invalid pilot scope digest") from error
     run_name = (
         f"{scope}-{reports.identity.model_id}-{reports.identity.input_view_id}"
         f"-{reports.identity.cohort_id}"
     )
+    return finalize_projection(run_name, base_tags, metrics, artifacts)
+
+
+def finalize_projection(
+    run_name: str,
+    base_tags: dict[str, str],
+    metrics: dict[str, MlflowMetricValue],
+    artifacts: tuple[PublishedArtifact, ...],
+    search_tag_keys: tuple[str, ...] = _SEARCH_TAG_KEYS,
+) -> MlflowProjection:
+    if any("'" in base_tags[name] for name in search_tag_keys):
+        raise MlflowProjectionError("search identity contains an unrepresentable quote")
     payload: JsonValue = {
         "projection_version": PROJECTION_VERSION,
-        "scope": scope,
+        "scope": base_tags["crux.scope"],
         "run_name": run_name,
         "tags": base_tags,
         "metrics": metrics,
@@ -223,6 +254,7 @@ def build_mlflow_projection(
         tags=MappingProxyType(tags),
         metrics=MappingProxyType(metrics),
         artifacts=artifacts,
+        search_tag_keys=search_tag_keys,
     )
 
 
@@ -380,7 +412,7 @@ def validate_tracking_uri(raw_uri: str, *, insecure_tls: bool = False) -> str:
     return raw_uri
 
 
-def _validate_artifact_uri(raw_uri: str | None) -> None:
+def _validate_artifact_uri(raw_uri: str | None, *, tracking_uri: str | None = None) -> None:
     """Gate the run's server-provided artifact destination before upload.
 
     ``client.log_artifact`` re-resolves ``run.info.artifact_uri`` per call: an
@@ -398,9 +430,15 @@ def _validate_artifact_uri(raw_uri: str | None) -> None:
         raise MlflowPublicationError("unsafe_artifact_uri")
     try:
         parts = urlsplit(raw_uri)
+        tracking_host = urlsplit(tracking_uri).hostname if tracking_uri else None
     except ValueError as error:
         raise MlflowPublicationError("unsafe_artifact_uri") from error
     scheme = parts.scheme.lower()
+    if tracking_host == "dagshub.com" and not (
+        (scheme == "https" and parts.hostname == tracking_host)
+        or (scheme == "mlflow-artifacts" and not parts.netloc)
+    ):
+        raise MlflowPublicationError("unsafe_artifact_uri")
     if scheme in ("", "file"):
         if parts.netloc.lower() not in ("", "localhost") or parts.path.startswith(("//", "\\\\")):
             raise MlflowPublicationError("unsafe_artifact_uri") from ValueError(
@@ -423,13 +461,15 @@ def _validate_artifact_uri(raw_uri: str | None) -> None:
     )
 
 
-def build_matching_runs_filter(tags: Mapping[str, str]) -> str:
+def build_matching_runs_filter(
+    tags: Mapping[str, str], search_tag_keys: tuple[str, ...] = _SEARCH_TAG_KEYS
+) -> str:
     """Build an MLflow filter over quote-free search-identity tag values.
 
     MLflow strips the surrounding quotes but never unescapes the value, so a
     tag value containing a single quote is rejected at projection time.
     """
-    clauses = [f"tags.\"{name}\" = '{tags[name]}'" for name in _SEARCH_TAG_KEYS]
+    clauses = [f"tags.\"{name}\" = '{tags[name]}'" for name in search_tag_keys]
     return " and ".join(clauses)
 
 
@@ -483,7 +523,7 @@ def _resolve_experiment_id(client: MlflowClient, experiment_name: str) -> str:
 def _find_published_run(
     client: MlflowClient, experiment_id: str, projection: MlflowProjection
 ) -> Run | None:
-    filter_string = build_matching_runs_filter(projection.tags)
+    filter_string = build_matching_runs_filter(projection.tags, projection.search_tag_keys)
 
     def search():
         return client.search_runs(
@@ -534,6 +574,8 @@ def _log_metrics(
 
 
 def _stage_verified_artifacts(artifacts: tuple[PublishedArtifact, ...], stage: Path) -> list[Path]:
+    if len({artifact.path.name for artifact in artifacts}) != len(artifacts):
+        raise MlflowPublicationError("artifact_upload_failed")
     staged: list[Path] = []
     for artifact in artifacts:
         try:
@@ -715,7 +757,7 @@ def publish_mlflow_projection(
             artifact_uri = published.info.artifact_uri
         # Rejected before the log/finalize stage so the live run stays
         # resumable once the server's artifact destination is fixed.
-        _validate_artifact_uri(artifact_uri)
+        _validate_artifact_uri(artifact_uri, tracking_uri=getattr(client, "tracking_uri", None))
         try:
             _log_metrics(client, run_id, projection.metrics)
             _log_artifacts(client, run_id, projection.artifacts)

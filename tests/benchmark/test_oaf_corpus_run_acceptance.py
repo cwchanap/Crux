@@ -86,7 +86,7 @@ def _fake_manifests() -> tuple[LoadedReferenceSetManifest, LoadedReferenceTiming
     )
 
 
-def _reference_mapping(simfile_id: int) -> ReferenceMappingResult:
+def _reference_mapping(simfile_id: int, source_hash: str = SHA_A) -> ReferenceMappingResult:
     return map_reference_events(
         (
             NativeReferenceEvent(
@@ -94,7 +94,7 @@ def _reference_mapping(simfile_id: int) -> ReferenceMappingResult:
                 selected_chart_key=f"{simfile_id}/chart.dtx",
                 selected_chart_content_hash=SHA_A,
                 source_audio_key=f"{simfile_id}/audio.wav",
-                source_audio_content_hash=SHA_A,
+                source_audio_content_hash=source_hash,
                 source_order=0,
                 measure=1,
                 position=0.0,
@@ -1549,3 +1549,188 @@ def test_expected_skips_and_quarantines_do_not_make_healthy_run_partial(
     assert outcome.failed_count == 0
     assert outcome.skipped_count == 1
     assert outcome.quarantined_count == 1
+
+
+def test_prepared_tf215_scope_reports_and_cache_identity(tmp_path, monkeypatch):
+    import src.benchmark.oaf_corpus_run as runner
+    import src.benchmark.stem_pilot_inputs as inputs
+    from src.benchmark.input_view import SPLEETER_INPUT_VIEW_ID
+    from src.benchmark.reports import load_published_cohort_reports
+
+    request, runtime, _ = _install_tf215_run_seams(monkeypatch, tmp_path)
+    manifest_path = tmp_path / "prepared" / "manifest.json"
+    manifest_path.parent.mkdir()
+    request = replace(
+        request, include_simfile_ids=(), resume=True, prepared_input_manifest_path=manifest_path
+    )
+    reference, _ = _fake_manifests()
+    monkeypatch.setattr(inputs, "RANKED_SIMFILE_IDS", (10, 20))
+    monkeypatch.setattr(inputs, "REFERENCE_MANIFEST_SHA256", reference.manifest_sha256)
+    monkeypatch.setattr(inputs, "TIMING_MANIFEST_SHA256", SHA_B)
+    # Use a real canonical WAV and content-addressed source cache across all selections.
+    canonical = (Path(__file__).parents[1] / "fixtures/oaf_tf1_smoke/canonical.wav").read_bytes()
+    digest = sha256(canonical).hexdigest()
+    mappings = {sid: _reference_mapping(sid, digest) for sid in (10, 20)}
+    monkeypatch.setattr(runner, "preflight_reference_mappings", lambda *_args, **_kwargs: mappings)
+    cache_key = f"sha256/{digest[:2]}/{digest}"
+    source_path = request.cache_dir / cache_key
+    source_path.parent.mkdir(parents=True)
+    source_path.write_bytes(canonical)
+    shared = manifest_path.parent / "drums.wav"
+    shared.write_bytes(canonical)
+    monkeypatch.setattr(
+        runner,
+        "resolve_source_audio",
+        lambda row, *_args, load_body, **_kwargs: ResolvedSourceAudio(
+            source_path, row["source_audio_key"], digest, 1.0, canonical if load_body else None
+        ),
+    )
+
+    def write_manifest(ids, *, failed=(), lock=SHA_B, canonical_sha=digest):
+        members = [
+            {"rank": rank, "simfile_id": simfile_id} for rank, simfile_id in enumerate(ids, 1)
+        ]
+        rows = []
+        for member in members:
+            sid = member["simfile_id"]
+            if sid in failed:
+                rows.append({**member, "failure_code": "separator_failed"})
+            else:
+                rows.append(
+                    {
+                        **member,
+                        "input_manifest": {
+                            "schema": "crux.input-view-manifest/v1",
+                            "source_audio_id": f"{sid}/audio.wav",
+                            "source_audio_sha256": digest,
+                            "source_path": cache_key,
+                            "input_view_id": SPLEETER_INPUT_VIEW_ID,
+                            "input_audio_sha256": canonical_sha,
+                            "input_audio_path": shared.name,
+                        },
+                    }
+                )
+        manifest_path.write_bytes(
+            canonical_json_bytes(
+                {
+                    "schema": inputs.PREPARED_INPUT_SCHEMA,
+                    "scope_sha256": inputs.SCOPE_SHA256,
+                    "reference_manifest_sha256": inputs.REFERENCE_MANIFEST_SHA256,
+                    "timing_manifest_sha256": SHA_B,
+                    "input_view_id": SPLEETER_INPUT_VIEW_ID,
+                    "separator_lock_sha256": lock,
+                    "members": members,
+                    "rows": rows,
+                }
+            )
+        )
+
+    calls = []
+
+    class Backend:
+        def descriptor(self):
+            return runtime.descriptor
+
+        def transcribe(self, audio):
+            assert audio.input_view_id == SPLEETER_INPUT_VIEW_ID
+            assert audio.path != shared and audio.path.read_bytes() == shared.read_bytes()
+            calls.append(audio.source_audio_id)
+            return NativePrediction(audio, runtime.descriptor, (_candidate_kick(0.25),))
+
+        def close(self):
+            pass
+
+    def run(selected=request):
+        return run_oaf_corpus(selected, backend_factory=lambda **_: Backend())
+
+    write_manifest((10, 20), failed=(20,))
+    outcome = run()
+    assert (outcome.exit_code, outcome.overall_status) == (1, "partial")
+    snapshot = runner.parse_oaf_corpus_run(outcome.run_path.read_bytes())
+    assert snapshot.get("completed_at") is None
+    assert (
+        snapshot["prepared_input_manifest_sha256"] == sha256(manifest_path.read_bytes()).hexdigest()
+    )
+    assert snapshot["inference_config"]["runtime_sha256"] == runtime.sha256
+    assert snapshot["reference_manifest_sha256"] == reference.manifest_sha256
+    ready, failed = snapshot["items"]
+    assert (ready["simfile_id"], failed["simfile_id"]) == (10, 20)
+    assert failed["runner_failure_code"] == "prepared_input_failed"
+    assert failed["failure_detail"] == "separator_failed"
+    reports = load_published_cohort_reports(outcome.reports_path)
+    assert reports.identity.input_view_id == SPLEETER_INPUT_VIEW_ID
+    assert dict(reports.population.reason_counts) == {"inference_failed": 1}
+    assert [(item.simfile_id, item.failure_reason) for item in reports.items] == [
+        ("10", None),
+        ("20", "inference_failed"),
+    ]
+    assert calls == ["10/audio.wav"]
+    for scope in ({"include_simfile_ids": (30,)}, {"exclude_simfile_ids": (30,)}):
+        assert run(replace(request, **scope)).exit_code == 2
+    subset = run(replace(request, exclude_simfile_ids=(20,)))
+    assert subset.exit_code == 0
+    assert [row.simfile_id for row in load_published_cohort_reports(subset.reports_path).items] == [
+        "10"
+    ]
+
+    # Alter reference and membership together. Reuse the song without inventing cold timing.
+    changed_reference = replace(reference, manifest_sha256="d" * 64)
+    monkeypatch.setattr(runner, "load_reference_set_manifest", lambda _: changed_reference)
+    monkeypatch.setattr(inputs, "REFERENCE_MANIFEST_SHA256", changed_reference.manifest_sha256)
+    write_manifest((10,))
+    reused = run()
+    assert reused.exit_code == 0 and reused.run_id != outcome.run_id
+    (reused_row,) = runner.parse_oaf_corpus_run(reused.run_path.read_bytes())["items"]
+    assert reused_row["execution_disposition"] == "resumed"
+    assert reused_row["prediction_path"] == ready["prediction_path"]
+    assert reused_row.get("wall_time_sec") is None
+    assert calls == ["10/audio.wav"]
+
+    write_manifest((10, 20))
+    recovered = run()
+    assert recovered.exit_code == 0
+    assert calls == ["10/audio.wav", "20/audio.wav"]
+    write_manifest((10,), lock="e" * 64)
+    new_lock = run()
+    assert new_lock.exit_code == 0
+    different = runner.parse_oaf_corpus_run(new_lock.run_path.read_bytes())
+    assert different["items"][0]["prediction_path"] != ready["prediction_path"]
+    assert calls == ["10/audio.wav", "20/audio.wav", "10/audio.wav"]
+
+    # Prior snapshot must agree with the live TF2 runtime and selected envelope.
+    for field, value in (("runtime_identity", {}), ("prepared_input_manifest_sha256", SHA_A)):
+        new_lock.run_path.write_bytes(runner.render_oaf_corpus_run({**different, field: value}))
+        assert run().exit_code == 2
+    new_lock.run_path.write_bytes(runner.render_oaf_corpus_run(different))
+
+    # A damaged restore must keep the original digest through successive retries.
+    original_row = different["items"][0]
+    prediction_path = request.output_dir / original_row["prediction_path"]
+    original_bytes = prediction_path.read_bytes()
+    original_prediction = read_prediction_artifact(original_bytes).prediction
+    event = original_prediction.events[0]
+    altered = replace(event, native=replace(event.native, time_sec=0.3))
+    changed_bytes = render_prediction_artifact(replace(original_prediction, events=(altered,)))
+    for invalid_bytes in (b"truncated restore", changed_bytes):
+        prediction_path.write_bytes(invalid_bytes)
+        rejected = run()
+        assert rejected.exit_code == 1
+        (rejected_row,) = runner.parse_oaf_corpus_run(rejected.run_path.read_bytes())["items"]
+        assert rejected_row["runner_failure_code"] == "prediction_artifact_invalid"
+        assert (
+            rejected_row["prediction_artifact_sha256"] == original_row["prediction_artifact_sha256"]
+        )
+    prediction_path.write_bytes(original_bytes)
+    repaired = run()
+    assert repaired.exit_code == 0
+    (repaired_row,) = runner.parse_oaf_corpus_run(repaired.run_path.read_bytes())["items"]
+    assert repaired_row["execution_disposition"] == "resumed"
+    assert repaired_row["wall_time_sec"] == original_row["wall_time_sec"]
+
+    shared.write_bytes(canonical[:-1] + bytes((canonical[-1] ^ 1,)))
+    damaged = run()
+    assert damaged.exit_code == 1
+    (damaged_row,) = runner.parse_oaf_corpus_run(damaged.run_path.read_bytes())["items"]
+    assert damaged_row["runner_failure_code"] == "canonical_input_failed"
+    assert calls == ["10/audio.wav", "20/audio.wav", "10/audio.wav"]
+    assert shared.is_file() and source_path.read_bytes() == canonical
