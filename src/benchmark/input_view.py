@@ -16,6 +16,13 @@ from src.benchmark.backend_identity import require_sha256, sha256_hex, strict_js
 from src.benchmark.backends import CanonicalAudio
 from src.benchmark.corpus_cache import ResolvedSourceAudio
 
+FULL_MIX_INPUT_VIEW_ID = "crux.oaf-full-mix-mono44k1-pcm16/v1"
+SPLEETER_INPUT_VIEW_ID = "crux.oaf-spleeter4-drums-mono44k1-pcm16/v1"
+HTDEMUCS_INPUT_VIEW_ID = "crux.oaf-htdemucs-drums-mono44k1-pcm16/v1"
+BENCHMARK_INPUT_VIEW_IDS = frozenset(
+    (FULL_MIX_INPUT_VIEW_ID, SPLEETER_INPUT_VIEW_ID, HTDEMUCS_INPUT_VIEW_ID)
+)
+
 _MANIFEST_SCHEMA = "crux.input-view-manifest/v1"
 _MANIFEST_KEYS = frozenset(
     {
@@ -455,6 +462,16 @@ def _anchored_manifest_path(root: Path, raw_path: str, field: str) -> Path:
     if any(component in {"", ".", ".."} for component in path.parts):
         raise ValueError(f"{field} contains an invalid path component")
     return root.joinpath(*path.parts)
+
+
+def read_input_view_artifact(root: Path, relative_path: str) -> bytes:
+    """Read retained input bytes beneath a separate prepared-input root."""
+    path = _anchored_manifest_path(root, relative_path, "input_audio_path")
+    root_fd = os.open(root, _DIRECTORY_OPEN_FLAGS)
+    try:
+        return _read_manifest_artifact(root_fd, path.relative_to(root), "input_audio_path")
+    finally:
+        _close_fd(root_fd)
 
 
 def _read_manifest_artifact(root_fd: int, relative_path: Path, field: str) -> bytes:

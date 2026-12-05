@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-import os
-import tempfile
+import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from decimal import Decimal
@@ -14,14 +13,18 @@ from src.benchmark.artifact_io import read_regular_file_no_follow
 from src.benchmark.backend_identity import (
     MUSCRIPTOR_BACKEND_ID,
     OAF_BACKEND_ID,
+    OAF_TF215_BACKEND_ID,
     StrictJsonError,
     canonical_json_bytes,
     require_sha256,
+    sha256_hex,
     strict_json_loads,
 )
 from src.benchmark.cohort_scoring import SCORING_VERSION, CohortIdentity
+from src.benchmark.input_view import BENCHMARK_INPUT_VIEW_IDS, FULL_MIX_INPUT_VIEW_ID
 from src.benchmark.published_comparison import (
     COMPARISON_SCHEMA,
+    COMPARISON_TITLE,
     ComparisonIntegrityError,
     _aggregate_rows,
     _csv_decimal,
@@ -32,10 +35,8 @@ from src.benchmark.published_comparison import (
     _population,
     _runtime,
     _summary,
-    _write_csv,
-    _write_markdown,
     pairable_success_ids,
-    selected_rows,
+    write_comparison_artifacts,
 )
 from src.benchmark.reference_set_manifest import load_reference_set_manifest
 from src.benchmark.reference_timing_manifest import load_reference_timing_manifest
@@ -43,6 +44,7 @@ from src.benchmark.reports import (
     _ITEM_FIELDNAMES,
     _PER_CLASS_FIELDNAMES,
     _PER_SONG_FIELDNAMES,
+    PublishedCohortReports,
     ReportIntegrityError,
     _bounded_csv_metric,
     _csv_int,
@@ -57,6 +59,13 @@ from src.benchmark.reports import (
 )
 from src.benchmark.reports import (
     _parse_song_rows as _parse_published_song_rows,
+)
+from src.benchmark.separation_comparison import aggregate_paired_event_micro
+from src.benchmark.stem_pilot_inputs import (
+    REFERENCE_MANIFEST_SHA256,
+    SCOPE_SHA256,
+    TIMING_MANIFEST_SHA256,
+    load_ranked_pilot_scope,
 )
 from src.benchmark.taxonomy import DTX_LANE_MAP_VERSION, TAXONOMY_VERSION
 
@@ -82,40 +91,6 @@ _REPORT_IDENTITY_FIELDS = (
 _ITEM_FIELDS = _ITEM_FIELDNAMES
 _SONG_FIELDS = _PER_SONG_FIELDNAMES
 _CLASS_FIELDS = _PER_CLASS_FIELDNAMES
-_SONG_OUTPUT_FIELDS = (
-    "simfile_id",
-    "tolerance_ms",
-    "mode",
-    "oaf_precision",
-    "muscriptor_precision",
-    "delta_precision",
-    "oaf_recall",
-    "muscriptor_recall",
-    "delta_recall",
-    "oaf_f1",
-    "muscriptor_f1",
-    "delta_f1",
-)
-_CLASS_OUTPUT_FIELDS = (
-    "simfile_id",
-    "tolerance_ms",
-    "mode",
-    "common_class",
-    "oaf_reference_support",
-    "muscriptor_reference_support",
-    "oaf_prediction_support",
-    "muscriptor_prediction_support",
-    "oaf_precision",
-    "muscriptor_precision",
-    "delta_precision",
-    "oaf_recall",
-    "muscriptor_recall",
-    "delta_recall",
-    "oaf_f1",
-    "muscriptor_f1",
-    "delta_f1",
-)
-_MODES = {"raw": 0, "aligned": 1}
 _STATUS_BY_DISPOSITION = {
     "inferred": "success",
     "resumed": "success",
@@ -123,25 +98,27 @@ _STATUS_BY_DISPOSITION = {
     "skipped": "skipped",
     "quarantined": "quarantined",
 }
-_SCORE_COUNT_FIELDS = ("tp", "fp", "fn")
-_SIX_PLACES = Decimal("0.000001")
 
 
 @dataclass(frozen=True)
 class ComparisonRequest:
     """Inputs for one published-report comparison."""
 
-    oaf_run_path: Path
-    muscriptor_run_path: Path
+    left_run_path: Path
+    right_run_path: Path
     reference_manifest_path: Path
     timing_manifest_path: Path
     output_dir: Path
     subset_manifest_path: Path | None = None
+    mode: Literal["same-input", "same-model"] = "same-input"
+    left_label: str = "oaf"
+    right_label: str = "muscriptor"
+    scope_path: Path | None = None
 
     def __post_init__(self) -> None:
         for field in (
-            "oaf_run_path",
-            "muscriptor_run_path",
+            "left_run_path",
+            "right_run_path",
             "reference_manifest_path",
             "timing_manifest_path",
             "output_dir",
@@ -152,6 +129,24 @@ class ComparisonRequest:
             self.subset_manifest_path, Path
         ):
             raise TypeError("subset_manifest_path must be a Path or None")
+
+        if self.scope_path is not None and not isinstance(self.scope_path, Path):
+            raise TypeError("scope_path must be a Path or None")
+        if self.scope_path is not None and self.subset_manifest_path is not None:
+            raise ValueError("scope and subset-manifest are mutually exclusive")
+        if self.mode not in {"same-input", "same-model"}:
+            raise ValueError("invalid comparison mode")
+        labels = (self.left_label, self.right_label)
+        if any(not isinstance(v, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", v) for v in labels):
+            raise ValueError("comparison labels must use letters, digits, underscores or hyphens")
+        if self.left_label == self.right_label or set(labels) & {
+            "mode",
+            "delta",
+            "duration_seconds",
+            "tolerance_ms",
+            "pairable_song_count",
+        }:
+            raise ValueError("comparison labels collide with each other or a metric field")
 
 
 @dataclass(frozen=True)
@@ -192,6 +187,9 @@ class _RunIdentity:
     reference_timing_manifest_sha256: str
     reference_timing_version: str
     scoring_version: str
+    inference_config: Mapping[str, object] | None = None
+    runtime_sha256: str | None = None
+    environment_sha256: str | None = None
 
     def report_values(self) -> dict[str, str]:
         return {
@@ -210,6 +208,7 @@ class _RunItem:
     status: str
     source_audio_sha256: str | None
     input_audio_sha256: str | None
+    source_duration_sec: object = None
 
 
 @dataclass(frozen=True)
@@ -239,17 +238,10 @@ class _ClassRow:
 
 
 @dataclass(frozen=True)
-class _Reports:
-    items: dict[str, str]
-    songs: dict[tuple[str, int, str], _SongRow]
-    classes: dict[tuple[str, int, str, str], _ClassRow]
-
-
-@dataclass(frozen=True)
 class _RunEvidence:
     identity: _RunIdentity
     items: dict[str, _RunItem]
-    reports: _Reports
+    reports: PublishedCohortReports
     snapshot: Mapping[str, object]
 
 
@@ -434,6 +426,28 @@ def _parse_run_identity(snapshot: Mapping[str, object]) -> _RunIdentity:
     reference_manifest_version = snapshot.get("reference_manifest_version", "")
     if not isinstance(reference_manifest_version, str):
         _fail("reference_manifest_version must be a string")
+    config = inference_config if isinstance(inference_config, Mapping) else {}
+    for field in (
+        "model_lock_sha256",
+        "backend_descriptor_sha256",
+        "device",
+        "dtype",
+        "canonicalization_revision",
+        "checkpoint_revision",
+        "checkpoint_sha256",
+    ):
+        if field in config and field in snapshot and config[field] != snapshot[field]:
+            _fail(f"run snapshot {field} is internally inconsistent")
+    if descriptor_model is not None and descriptor_model != model_id:
+        _fail("run snapshot model_id is internally inconsistent")
+    runtime_sha = config.get("runtime_sha256")
+    if backend_id == OAF_TF215_BACKEND_ID or runtime_sha is not None:
+        runtime_sha = _hash(runtime_sha, "runtime_sha256")
+    if (
+        "runtime_identity" in snapshot
+        and sha256_hex(canonical_json_bytes(snapshot["runtime_identity"])) != runtime_sha
+    ):
+        _fail("runtime_identity does not match runtime_sha256")
     return _RunIdentity(
         cohort_id,
         model_id,
@@ -449,6 +463,11 @@ def _parse_run_identity(snapshot: Mapping[str, object]) -> _RunIdentity:
         ),
         _text(snapshot.get("reference_timing_version"), "reference_timing_version"),
         SCORING_VERSION,
+        config,
+        runtime_sha,
+        _hash(snapshot["environment_sha256"], "environment_sha256")
+        if "environment_sha256" in snapshot
+        else None,
     )
 
 
@@ -501,7 +520,9 @@ def _parse_run(path: Path) -> tuple[Mapping[str, object], _RunIdentity, dict[str
             _fail("source_audio_sha256 is malformed")
         elif input_hash is not None and not isinstance(input_hash, str):
             _fail("input_audio_sha256 is malformed")
-        parsed_items[simfile_id] = _RunItem(simfile_id, status, source_hash, input_hash)
+        parsed_items[simfile_id] = _RunItem(
+            simfile_id, status, source_hash, input_hash, raw.get("source_duration_sec")
+        )
     return snapshot, identity, parsed_items
 
 
@@ -549,35 +570,7 @@ def _load_evidence(
         _fail("items report population does not match run snapshot")
     if any(items_report[item_id] != item.status for item_id, item in run_items.items()):
         _fail("items report status does not match run snapshot")
-    songs_report = {
-        (row.simfile_id, row.tolerance_ms, row.mode): _SongRow(
-            row.simfile_id, row.tolerance_ms, row.mode, row.precision, row.recall, row.f1
-        )
-        for row in published.songs
-    }
-    classes_report = {
-        (row.simfile_id, row.tolerance_ms, row.mode, row.common_class): _ClassRow(
-            row.simfile_id,
-            row.tolerance_ms,
-            row.mode,
-            row.common_class,
-            row.reference_support,
-            row.prediction_support,
-            row.true_positives,
-            row.false_positives,
-            row.false_negatives,
-            row.precision,
-            row.recall,
-            row.f1,
-        )
-        for row in published.classes
-    }
-    reports = _Reports(
-        items_report,
-        songs_report,
-        classes_report,
-    )
-    return _RunEvidence(identity, run_items, reports, snapshot)
+    return _RunEvidence(identity, run_items, published, snapshot)
 
 
 def _validate_manifest_lineage(
@@ -607,20 +600,53 @@ def _validate_manifest_lineage(
 def _validate_backend_family(
     identity: _RunIdentity, *, expected_backend_id: str, argument: str
 ) -> None:
-    if identity.backend_id != expected_backend_id:
+    allowed = {expected_backend_id}
+    if expected_backend_id == OAF_BACKEND_ID:
+        allowed.add(OAF_TF215_BACKEND_ID)
+    if identity.backend_id not in allowed:
         family = "OaF" if expected_backend_id == OAF_BACKEND_ID else "MuScriptor"
         _fail(f"{argument} must contain {family} backend identity")
 
 
-def _validate_pair_run_identity(oaf: _RunIdentity, muscriptor: _RunIdentity) -> None:
-    for field in (
+def _validate_pair_run_identity(
+    left: _RunIdentity, right: _RunIdentity, mode: str = "same-input"
+) -> None:
+    fields = [
         "reference_manifest_sha256",
         "reference_timing_manifest_sha256",
         "reference_timing_version",
-        "input_view_id",
-    ):
-        if getattr(oaf, field) != getattr(muscriptor, field):
-            _fail(f"canonical-input run identity mismatch for {field}")
+        "scoring_version",
+    ]
+    if left.reference_manifest_version and right.reference_manifest_version:
+        fields.append("reference_manifest_version")
+    if mode == "same-input":
+        fields.append("input_view_id")
+    else:
+        fields.extend(
+            [
+                "backend_id",
+                "model_id",
+                "model_lock_sha256",
+                "prediction_map_version",
+                "runtime_sha256",
+                "environment_sha256",
+            ]
+        )
+        if not left.inference_config or not right.inference_config:
+            _fail("same-model comparison requires recorded inference configurations")
+    for field in fields:
+        if getattr(left, field) != getattr(right, field):
+            _fail(f"{mode} run identity mismatch for {field}")
+    configs = [dict(run.inference_config or {}) for run in (left, right)]
+    if mode == "same-input":
+        if configs[0].get("separator_lock_sha256") != configs[1].get("separator_lock_sha256"):
+            _fail("same-input run identity mismatch for separator_lock_sha256")
+    else:
+        for config in configs:
+            config.pop("input_view_id", None)
+            config.pop("separator_lock_sha256", None)
+        if configs[0] != configs[1]:
+            _fail("same-model run identity mismatch for inference_config")
 
 
 def _subset_ids(
@@ -651,26 +677,160 @@ def _subset_ids(
     return ids, subset
 
 
-def _pairable_ids(
-    oaf: _RunEvidence,
-    muscriptor: _RunEvidence,
-    selected_ids: set[str] | None,
-) -> tuple[set[str], dict[str, int]]:
-    return pairable_success_ids(
-        oaf,
-        muscriptor,
-        selected_ids,
-        require_identical_input_hash=True,
-        left_label="oaf",
-        right_label="muscriptor",
+def _pilot_ids(path: Path, left: _RunEvidence, right: _RunEvidence, mode: str) -> set[str]:
+    ids = {str(value) for value in load_ranked_pilot_scope(path)}
+    for run in (left, right):
+        if ids != set(run.items):
+            _fail("pilot run population differs from the exact ranked scope")
+        if run.snapshot.get("overall_status") not in {"complete", "partial"}:
+            _fail("pilot requires complete or terminal partial evidence")
+        if run.snapshot.get("overall_status") == "complete" and not run.snapshot.get(
+            "completed_at"
+        ):
+            _fail("complete pilot run lacks completed_at")
+        for field in ("success_count", "failed_count", "skipped_count", "quarantined_count"):
+            if run.snapshot.get(field) != getattr(run.reports.population, field):
+                _fail(f"pilot run count mismatch for {field}")
+        if (
+            run.identity.reference_manifest_sha256 != REFERENCE_MANIFEST_SHA256
+            or run.identity.reference_timing_manifest_sha256 != TIMING_MANIFEST_SHA256
+        ):
+            _fail("pilot reference/timing digest differs from the fixed anchors")
+        if run.identity.backend_id not in {OAF_TF215_BACKEND_ID, MUSCRIPTOR_BACKEND_ID}:
+            _fail("pilot requires the TF2.15 OaF or locked MuScriptor backend")
+        if mode == "same-model" and run.identity.backend_id == MUSCRIPTOR_BACKEND_ID:
+            _hash(run.identity.environment_sha256, "environment_sha256")
+        if run.identity.input_view_id not in BENCHMARK_INPUT_VIEW_IDS:
+            _fail("pilot input view is unsupported")
+        _hash(run.snapshot.get("prepared_input_manifest_sha256"), "prepared_input_manifest_sha256")
+        if not run.identity.inference_config or sha256_hex(
+            canonical_json_bytes(run.identity.inference_config)
+        ) != run.snapshot.get("inference_config_sha256"):
+            _fail("pilot inference config digest mismatch")
+        if {a.tolerance_ms for a in run.reports.aggregates} != {30, 50, 100}:
+            _fail("pilot requires raw and aligned scores at 30, 50, and 100 ms")
+    if mode == "same-model" and (
+        left.identity.input_view_id != FULL_MIX_INPUT_VIEW_ID
+        or right.identity.input_view_id == FULL_MIX_INPUT_VIEW_ID
+    ):
+        _fail("pilot same-model comparisons require full mix on the left and a stem on the right")
+    if (
+        mode == "same-input"
+        and left.snapshot["prepared_input_manifest_sha256"]
+        != right.snapshot["prepared_input_manifest_sha256"]
+    ):
+        _fail("same-input pilot prepared manifest digest mismatch")
+    return ids
+
+
+def _paired_durations(left: _RunEvidence, right: _RunEvidence, ids: set[str]) -> dict[str, Decimal]:
+    durations = {}
+    for simfile_id in sorted(ids, key=int):
+        values = [run.items[simfile_id].source_duration_sec for run in (left, right)]
+        if any(
+            isinstance(value, bool) or not isinstance(value, (Decimal, int, float))
+            for value in values
+        ):
+            _fail(f"missing or invalid source_duration_sec for {simfile_id}")
+        a, b = (Decimal(str(value)) for value in values)
+        if not a.is_finite() or not b.is_finite() or a <= 0 or a != b:
+            _fail(f"invalid or unequal source_duration_sec for {simfile_id}")
+        durations[simfile_id] = a
+    return durations
+
+
+def _decision_outcome(count: int, wins: int, delta: Decimal | None) -> str:
+    if count < 24:
+        return "inconclusive"
+    if delta is not None and delta >= Decimal("0.02") and wins * 100 >= count * 60:
+        return "pass"
+    return "does_not_pass"
+
+
+def _add_pilot_results(summary, request, left, right, pairable_ids, exclusion_ids, song_rows):
+    durations = _paired_durations(left, right, pairable_ids)
+
+    def pooled(ids):
+        return aggregate_paired_event_micro(
+            left.reports,
+            right.reports,
+            ids,
+            durations,
+            left_label=request.left_label,
+            right_label=request.right_label,
+        )
+
+    grid = pooled(pairable_ids)
+    primary = next(r for r in grid if (r["mode"], r["tolerance_ms"]) == ("raw", 50))
+    deltas = {
+        r["simfile_id"]: Decimal(r["delta_f1"])
+        for r in song_rows
+        if r["mode"] == "raw" and r["tolerance_ms"] == "50" and r["delta_f1"]
+    }
+    defined = set(deltas)
+    defined_primary = (
+        primary
+        if defined == pairable_ids
+        else next(
+            (r for r in pooled(defined) if (r["mode"], r["tolerance_ms"]) == ("raw", 50)), None
+        )
     )
-
-
-def _selected_rows[T](rows: Mapping[T, object], selected_ids: set[str] | None) -> dict[T, object]:
-    return selected_rows(rows, selected_ids)
-
-
-# The model-neutral comparison implementation lives in published_comparison.py.
+    wins = sum(v > 0 for v in deltas.values())
+    undefined = sorted(pairable_ids - defined, key=int)
+    outcome = None
+    if request.mode == "same-model":
+        outcome = _decision_outcome(
+            len(defined), wins, defined_primary["delta"]["f1"] if defined_primary else None
+        )
+    summary["identity"].update(
+        scope_sha256=SCOPE_SHA256,
+        scope="pilot",
+        reference_quality="fixed_candidates_not_listening_reviewed",
+    )
+    for label, run in [(request.left_label, left), (request.right_label, right)]:
+        inferred = [
+            row for row in run.snapshot["items"] if row["execution_disposition"] == "inferred"
+        ]
+        timings = [row["wall_time_sec"] for row in inferred if row.get("wall_time_sec") is not None]
+        if any(isinstance(t, bool) or not isinstance(t, (Decimal, int)) or t < 0 for t in timings):
+            _fail("invalid recorded cold inference wall time")
+        summary["models"][label]["runtime"].update(
+            inferred_count=len(inferred),
+            resumed_count=sum(
+                row["execution_disposition"] == "resumed" for row in run.snapshot["items"]
+            ),
+            cold_measured_count=len(timings),
+            cold_inference_wall_time_sec=sum(timings) if timings else None,
+        )
+        summary["models"][label].update(
+            snapshot_sha256=sha256_hex(canonical_json_bytes(run.snapshot)),
+            overall_status=run.snapshot["overall_status"],
+            backend_id=run.identity.backend_id,
+            runtime_sha256=run.identity.runtime_sha256,
+            environment_sha256=run.identity.environment_sha256,
+            prepared_input_manifest_sha256=run.snapshot["prepared_input_manifest_sha256"],
+            inference_config_sha256=run.snapshot["inference_config_sha256"],
+            separator_lock_sha256=run.identity.inference_config.get("separator_lock_sha256"),
+            failed_ids=sorted(
+                (i for i, item in run.items.items() if item.status == "failed"), key=int
+            ),
+        )
+    summary["pairing"].update(paired_ids=sorted(pairable_ids, key=int), exclusion_ids=exclusion_ids)
+    summary.update(
+        primary=primary,
+        supporting_raw=[r for r in grid if r["mode"] == "raw" and r["tolerance_ms"] != 50],
+        aligned_diagnostics=[r for r in grid if r["mode"] == "aligned"],
+        decision={
+            "defined_ids": sorted(defined, key=int),
+            "undefined_ids": undefined,
+            "wins": wins,
+            "ties": sum(v == 0 for v in deltas.values()),
+            "losses": sum(v < 0 for v in deltas.values()),
+            "undefined": len(undefined),
+            "defined_primary": defined_primary,
+            "outcome": outcome,
+        },
+    )
 
 
 def compare_oaf_muscriptor(request: ComparisonRequest) -> ComparisonOutcome:
@@ -680,72 +840,101 @@ def compare_oaf_muscriptor(request: ComparisonRequest) -> ComparisonOutcome:
     try:
         reference_manifest = load_reference_set_manifest(request.reference_manifest_path)
         timing_manifest = load_reference_timing_manifest(request.timing_manifest_path)
-        oaf = _load_evidence(
-            request.oaf_run_path,
-            expected_backend_id=OAF_BACKEND_ID,
-            argument="--oaf-run",
+        families = (
+            (OAF_BACKEND_ID, MUSCRIPTOR_BACKEND_ID)
+            if request.mode == "same-input"
+            else (None, None)
         )
-        muscriptor = _load_evidence(
-            request.muscriptor_run_path,
-            expected_backend_id=MUSCRIPTOR_BACKEND_ID,
-            argument="--muscriptor-run",
+        left = _load_evidence(
+            request.left_run_path, expected_backend_id=families[0], argument="--left-run"
         )
-        _validate_manifest_lineage(oaf, reference_manifest, timing_manifest)
-        _validate_manifest_lineage(muscriptor, reference_manifest, timing_manifest)
-        _validate_pair_run_identity(oaf.identity, muscriptor.identity)
+        right = _load_evidence(
+            request.right_run_path, expected_backend_id=families[1], argument="--right-run"
+        )
+        for run in (left, right):
+            _validate_manifest_lineage(run, reference_manifest, timing_manifest)
+        _validate_pair_run_identity(left.identity, right.identity, request.mode)
         selected_ids, subset_manifest = _subset_ids(
-            request.subset_manifest_path,
-            reference_manifest,
-            timing_manifest,
-            (oaf, muscriptor),
+            request.subset_manifest_path, reference_manifest, timing_manifest, (left, right)
         )
-        pairable_ids, exclusions = _pairable_ids(oaf, muscriptor, selected_ids)
-        oaf_songs = _selected_rows(oaf.reports.songs, selected_ids)
-        muscriptor_songs = _selected_rows(muscriptor.reports.songs, selected_ids)
-        oaf_classes = _selected_rows(oaf.reports.classes, selected_ids)
-        muscriptor_classes = _selected_rows(muscriptor.reports.classes, selected_ids)
-        song_rows = _paired_song_rows(oaf_songs, muscriptor_songs, pairable_ids)  # type: ignore[arg-type]
+        pilot = request.scope_path is not None
+        if pilot:
+            selected_ids = _pilot_ids(request.scope_path, left, right, request.mode)
+        labels = {"left_label": request.left_label, "right_label": request.right_label}
+        exclusion_ids = {}
+        pairable_ids, exclusions = pairable_success_ids(
+            left,
+            right,
+            selected_ids,
+            require_identical_input_hash=request.mode == "same-input",
+            exclusion_ids=exclusion_ids if pilot else None,
+            **labels,
+        )
+        if pilot and not pairable_ids:
+            _fail("pilot has no pairable successful songs")
+        song_rows = _paired_song_rows(
+            *(
+                {(r.simfile_id, r.tolerance_ms, r.mode): r for r in run.reports.songs}
+                for run in (left, right)
+            ),
+            pairable_ids,
+            **labels,
+        )
         class_rows, class_exclusions = _paired_class_rows(
-            oaf_classes,
-            muscriptor_classes,
+            *(
+                {
+                    (r.simfile_id, r.tolerance_ms, r.mode, r.common_class): r
+                    for r in run.reports.classes
+                }
+                for run in (left, right)
+            ),
             pairable_ids,
-        )  # type: ignore[arg-type]
-        exclusions = {**exclusions, **class_exclusions}
-        # No prediction or scorer is loaded by this module.
+            **labels,
+        )
+        identity = {
+            "reference_manifest_sha256": reference_manifest.manifest_sha256,
+            "reference_manifest_version": reference_manifest.corpus_version,
+            "reference_timing_manifest_sha256": timing_manifest.manifest_sha256,
+            "reference_timing_version": timing_manifest.corpus_version,
+            "taxonomy_version": TAXONOMY_VERSION,
+            "lane_map_version": DTX_LANE_MAP_VERSION,
+        }
+        if request.mode == "same-input":
+            identity["input_view_id"] = left.identity.input_view_id
+        identity["scoring_version"] = SCORING_VERSION
+        legacy = (
+            not pilot
+            and request.mode == "same-input"
+            and (request.left_label, request.right_label) == ("oaf", "muscriptor")
+        )
+        if not legacy:
+            identity["mode"] = request.mode
         summary = _summary(
-            oaf,
-            muscriptor,
+            left,
+            right,
             pairable_ids,
-            exclusions,
+            {**exclusions, **class_exclusions},
             song_rows,
             class_rows,
             reference_manifest,
             timing_manifest,
             request.subset_manifest_path,
             subset_manifest,
-            identity={
-                "reference_manifest_sha256": reference_manifest.manifest_sha256,
-                "reference_manifest_version": reference_manifest.corpus_version,
-                "reference_timing_manifest_sha256": timing_manifest.manifest_sha256,
-                "reference_timing_version": timing_manifest.corpus_version,
-                "taxonomy_version": TAXONOMY_VERSION,
-                "lane_map_version": DTX_LANE_MAP_VERSION,
-                "input_view_id": oaf.identity.input_view_id,
-                "scoring_version": SCORING_VERSION,
-            },
+            identity=identity,
+            **labels,
         )
-        request.output_dir.mkdir(parents=True, exist_ok=True)
-        names = ("paired_per_song.csv", "paired_per_class.csv", "summary.json", "summary.md")
-        with tempfile.TemporaryDirectory(
-            prefix=".comparison-stage-", dir=request.output_dir
-        ) as stage_name:
-            staged = Path(stage_name)
-            _write_csv(staged / "paired_per_song.csv", _SONG_OUTPUT_FIELDS, song_rows)
-            _write_csv(staged / "paired_per_class.csv", _CLASS_OUTPUT_FIELDS, class_rows)
-            (staged / "summary.json").write_bytes(canonical_json_bytes(summary))
-            _write_markdown(staged / "summary.md", summary)
-            for name in names:
-                os.replace(staged / name, request.output_dir / name)
+        if pilot:
+            _add_pilot_results(
+                summary, request, left, right, pairable_ids, exclusion_ids, song_rows
+            )
+        title = (
+            COMPARISON_TITLE
+            if labels == {"left_label": "oaf", "right_label": "muscriptor"}
+            else f"{request.left_label} vs {request.right_label}"
+        )
+        write_comparison_artifacts(
+            request.output_dir, song_rows, class_rows, summary, title=title, **labels
+        )
     except ComparisonIntegrityError:
         raise
     except (OSError, StrictJsonError, TypeError, ValueError) as error:

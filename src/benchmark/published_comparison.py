@@ -95,6 +95,7 @@ def pairable_success_ids(
     selected_ids: set[str] | None,
     *,
     require_identical_input_hash: bool = True,
+    exclusion_ids: dict[str, list[str]] | None = None,
     left_label: str = "oaf",
     right_label: str = "muscriptor",
 ) -> tuple[set[str], dict[str, int]]:
@@ -123,7 +124,7 @@ def pairable_success_ids(
         and (selected_ids is None or str(item_id) in selected_ids)
     }
     common = left_success & right_success
-    source_mismatch = 0
+    source_mismatch = []
     pairable: set[str] = set()
     for simfile_id in sorted(common, key=int):
         left_item = left_items[simfile_id]
@@ -131,7 +132,7 @@ def pairable_success_ids(
         left_source = _item_hash(left_item, "source_audio_sha256")
         right_source = _item_hash(right_item, "source_audio_sha256")
         if left_source != right_source:
-            source_mismatch += 1
+            source_mismatch.append(simfile_id)
             continue
         if require_identical_input_hash and _item_hash(
             left_item, "input_audio_sha256"
@@ -144,8 +145,26 @@ def pairable_success_ids(
     exclusions = {
         f"{left_label}_only_success": len(left_success - right_success),
         f"{right_label}_only_success": len(right_success - left_success),
-        "source_audio_mismatch": source_mismatch,
+        "source_audio_mismatch": len(source_mismatch),
     }
+    if exclusion_ids is not None:
+        population_ids = set(left_items) | set(right_items)
+        if selected_ids is not None:
+            population_ids &= selected_ids
+        both_failed = {
+            i
+            for i in population_ids & left_items.keys() & right_items.keys()
+            if _item_status(left_items[i]) == _item_status(right_items[i]) == "failed"
+        }
+        reasons = {
+            f"{left_label}_only_success": left_success - right_success,
+            f"{right_label}_only_success": right_success - left_success,
+            "source_audio_mismatch": source_mismatch,
+            "both_failed": both_failed,
+            "other_neither_success": population_ids - left_success - right_success - both_failed,
+        }
+        exclusion_ids.update({key: sorted(ids, key=int) for key, ids in reasons.items()})
+        exclusions.update({key: len(ids) for key, ids in reasons.items()})
     return pairable, exclusions
 
 
@@ -682,6 +701,46 @@ def write_markdown(
                 f"{markdown_metric(row['mean_delta_f1'])} | "
                 f"{markdown_metric(row['median_delta_f1'])} |"
             )
+    if "primary" in summary:
+        lines.extend(
+            [
+                "",
+                "## Paired event-micro scores",
+                "",
+                f"| mode | tolerance (ms) | population | {left_label} F1 | {right_label} F1 | Δ F1 |",
+                "| --- | ---: | ---: | ---: | ---: | ---: |",
+            ]
+        )
+        decision = summary["decision"]
+        for label, rows in (
+            ("Primary", [summary["primary"]]),
+            ("Supporting", summary["supporting_raw"]),
+            ("Aligned diagnostic", summary["aligned_diagnostics"]),
+            ("Defined-score decision set", [decision["defined_primary"]]),
+        ):
+            for row in rows:
+                if row is not None:
+                    lines.append(
+                        f"| {label} | {row['tolerance_ms']} | {row['pairable_song_count']} | "
+                        f"{markdown_metric(row[left_label]['f1'])} | {markdown_metric(row[right_label]['f1'])} | "
+                        f"{markdown_metric(row['delta']['f1'])} |"
+                    )
+        lines.extend(
+            [
+                "",
+                f"Wins: {decision['wins']}. Ties: {decision['ties']}. Losses: {decision['losses']}. "
+                f"Undefined: {decision['undefined']}.",
+            ]
+        )
+        if decision["outcome"] is not None:
+            lines.append(f"Expansion screen: {decision['outcome']}.")
+        lines.extend(["", "### Excluded song IDs", ""])
+        lines.extend(
+            f"- {key}: {', '.join(ids) or 'none'}" for key, ids in pairing["exclusion_ids"].items()
+        )
+        lines.append(
+            f"- undefined primary scores: {', '.join(decision['undefined_ids']) or 'none'}"
+        )
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 

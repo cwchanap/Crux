@@ -572,8 +572,45 @@ def test_smoke_backend_compares_oracle_to_canonical_published_prediction(
     assert read_prediction_artifact(persisted).prediction == canonical_prediction
 
 
+@pytest.mark.parametrize("limit", [None, 3])
+def test_prepare_stem_pilot_inputs_builds_request(tmp_path: Path, monkeypatch, limit) -> None:
+    from src.benchmark import stem_pilot_inputs
+
+    paths = {
+        "scope": tmp_path / "scope.json",
+        "reference_manifest": tmp_path / "reference.jsonl",
+        "timing_manifest": tmp_path / "timing.jsonl",
+        "cache_dir": tmp_path / "sources",
+        "output_root": tmp_path / "prepared",
+        "spleeter_lock": tmp_path / "spleeter.json",
+        "spleeter_interpreter": tmp_path / "spleeter-venv/bin/python",
+        "spleeter_model_root": tmp_path / "spleeter-models",
+        "htdemucs_lock": tmp_path / "htdemucs.json",
+        "htdemucs_interpreter": tmp_path / "htdemucs-venv/bin/python",
+        "htdemucs_model_root": tmp_path / "htdemucs-models",
+    }
+    manifests = {
+        view: paths["output_root"] / view / "prepared-input-manifest.json"
+        for view in ("full_mix", "spleeter", "htdemucs")
+    }
+    prepare = Mock(return_value=manifests)
+    monkeypatch.setattr(stem_pilot_inputs, "prepare_stem_pilot_inputs", prepare)
+    args = ["benchmark", "prepare-stem-pilot-inputs"]
+    for name, path in paths.items():
+        args.extend(("--" + name.replace("_", "-"), str(path)))
+    if limit is not None:
+        args.extend(("--limit", str(limit)))
+
+    result = CliRunner().invoke(main, args, catch_exceptions=False)
+
+    assert result.exit_code == 0, result.output
+    prepare.assert_called_once_with(**paths, limit=limit)
+    assert json.loads(result.stdout) == {view: str(path) for view, path in manifests.items()}
+
+
+@pytest.mark.parametrize("prepared", [False, True])
 def test_run_oaf_corpus_builds_request_and_emits_quantized_canonical_summary(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, prepared: bool
 ) -> None:
     import src.benchmark.oaf_corpus_run as runner_module
 
@@ -581,6 +618,7 @@ def test_run_oaf_corpus_builds_request_and_emits_quantized_canonical_summary(
     timing_manifest_path = tmp_path / "hpa323.jsonl"
     cache_dir = tmp_path / "cache"
     output_dir = tmp_path / "output"
+    prepared_manifest = tmp_path / "prepared.json" if prepared else None
     run_path = output_dir / "runs" / "run-123" / "run.json"
     reports_path = output_dir / "runs" / "run-123" / "reports"
     captured: list[object] = []
@@ -622,6 +660,7 @@ def test_run_oaf_corpus_builds_request_and_emits_quantized_canonical_summary(
             "--exclude-simfile-id",
             "30",
             "--resume",
+            *(["--prepared-input-manifest", str(prepared_manifest)] if prepared else []),
         ],
         catch_exceptions=False,
     )
@@ -636,6 +675,7 @@ def test_run_oaf_corpus_builds_request_and_emits_quantized_canonical_summary(
     assert request.include_simfile_ids == (10, 20)
     assert request.exclude_simfile_ids == (30,)
     assert request.resume is True
+    assert request.prepared_input_manifest_path == prepared_manifest
 
     summary = json.loads(result.output)
     assert set(summary) == {
@@ -875,8 +915,9 @@ def test_run_oaf_corpus_non_positive_scope_is_canonical_fatal(tmp_path: Path, mo
     assert json.loads(result.output)["status"] == "failed"
 
 
+@pytest.mark.parametrize("prepared", [False, True])
 def test_run_muscriptor_corpus_builds_frozen_request_and_emits_summary(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, prepared: bool
 ) -> None:
     import src.benchmark.muscriptor_corpus_run as runner_module
     from src.benchmark.muscriptor_corpus_run import MuscriptorCorpusRunOutcome
@@ -885,6 +926,7 @@ def test_run_muscriptor_corpus_builds_frozen_request_and_emits_summary(
     timing_manifest_path = tmp_path / "hpa323.jsonl"
     cache_dir = tmp_path / "cache"
     output_dir = tmp_path / "output"
+    prepared_manifest = tmp_path / "prepared.json" if prepared else None
     run_path = output_dir / "runs" / "run-123" / "run.json"
     reports_path = output_dir / "runs" / "run-123" / "reports"
     captured: list[object] = []
@@ -928,6 +970,7 @@ def test_run_muscriptor_corpus_builds_frozen_request_and_emits_summary(
             "--exclude-simfile-id",
             "30",
             "--resume",
+            *(["--prepared-input-manifest", str(prepared_manifest)] if prepared else []),
         ],
         catch_exceptions=False,
     )
@@ -942,6 +985,7 @@ def test_run_muscriptor_corpus_builds_frozen_request_and_emits_summary(
     assert request.include_simfile_ids == (10, 20)
     assert request.exclude_simfile_ids == (30,)
     assert request.resume is True
+    assert request.prepared_input_manifest_path == prepared_manifest
 
     summary = json.loads(result.output)
     assert set(summary) == {
@@ -1121,6 +1165,7 @@ def test_reviewed_subset_commands_declare_exact_options() -> None:
             "--output-dir",
             "--include-simfile-id",
             "--exclude-simfile-id",
+            "--prepared-input-manifest",
             "--resume",
         },
         "score-muscriptor-reviewed-subset": {
@@ -1131,8 +1176,14 @@ def test_reviewed_subset_commands_declare_exact_options() -> None:
             "--output-dir",
         },
         "compare-oaf-muscriptor": {
+            "--left-run",
+            "--right-run",
             "--oaf-run",
             "--muscriptor-run",
+            "--left-label",
+            "--right-label",
+            "--mode",
+            "--scope",
             "--manifest",
             "--timing-manifest",
             "--output-dir",
@@ -1994,8 +2045,9 @@ def test_run_oaf_corpus_rejects_out_of_range_id_as_click_error(tmp_path: Path, m
     assert "Invalid value for '--include-simfile-id'" in result.output
 
 
+@pytest.mark.parametrize("pilot", [False, True])
 def test_compare_oaf_muscriptor_command_builds_request_and_emits_summary(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, pilot: bool
 ) -> None:
     import src.benchmark.muscriptor_comparison as comparison_module
 
@@ -2003,8 +2055,9 @@ def test_compare_oaf_muscriptor_command_builds_request_and_emits_summary(
     muscriptor_run = tmp_path / "muscriptor" / "run.json"
     manifest = tmp_path / "hpa324.jsonl"
     timing_manifest = tmp_path / "hpa323.jsonl"
+    scope = tmp_path / "scope.json"
     output_dir = tmp_path / "comparison"
-    for path in (oaf_run, muscriptor_run, manifest, timing_manifest):
+    for path in (oaf_run, muscriptor_run, manifest, timing_manifest, scope):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"fixture")
     captured: list[object] = []
@@ -2029,9 +2082,9 @@ def test_compare_oaf_muscriptor_command_builds_request_and_emits_summary(
         [
             "benchmark",
             "compare-oaf-muscriptor",
-            "--oaf-run",
+            "--left-run" if pilot else "--oaf-run",
             str(oaf_run),
-            "--muscriptor-run",
+            "--right-run" if pilot else "--muscriptor-run",
             str(muscriptor_run),
             "--manifest",
             str(manifest),
@@ -2039,6 +2092,20 @@ def test_compare_oaf_muscriptor_command_builds_request_and_emits_summary(
             str(timing_manifest),
             "--output-dir",
             str(output_dir),
+            *(
+                [
+                    "--scope",
+                    str(scope),
+                    "--mode",
+                    "same-model",
+                    "--left-label",
+                    "oaf_full_mix",
+                    "--right-label",
+                    "oaf_spleeter",
+                ]
+                if pilot
+                else []
+            ),
         ],
         catch_exceptions=False,
     )
@@ -2046,8 +2113,12 @@ def test_compare_oaf_muscriptor_command_builds_request_and_emits_summary(
     assert result.exit_code == 0
     assert len(captured) == 1
     request = captured[0]
-    assert request.oaf_run_path == oaf_run
-    assert request.muscriptor_run_path == muscriptor_run
+    assert request.left_run_path == oaf_run
+    assert request.right_run_path == muscriptor_run
+    assert request.left_label == ("oaf_full_mix" if pilot else "oaf")
+    assert request.right_label == ("oaf_spleeter" if pilot else "muscriptor")
+    assert request.mode == ("same-model" if pilot else "same-input")
+    assert request.scope_path == (scope if pilot else None)
     assert request.reference_manifest_path == manifest
     assert request.timing_manifest_path == timing_manifest
     assert request.output_dir == output_dir
@@ -2465,8 +2536,9 @@ def _write_mlflow_report_files(reports_path: Path) -> None:
         (reports_path / name).write_bytes(name.encode() + b"\n")
 
 
+@pytest.mark.parametrize("pilot_scope_sha256", [None, "a" * 64])
 def test_publish_mlflow_cohort_emits_canonical_publication_summary(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, pilot_scope_sha256: str | None
 ) -> None:
     import src.benchmark.mlflow_export as mlflow_module
     import src.benchmark.reports as reports_module
@@ -2486,8 +2558,10 @@ def test_publish_mlflow_cohort_emits_canonical_publication_summary(
         captured["staged_summary"] = (path / "summary.json").read_bytes()
         return sentinel_reports
 
-    def fake_project(reports: object, report_dir: Path, *, scope: str) -> object:
-        captured["projection"] = (reports, report_dir, scope)
+    def fake_project(
+        reports: object, report_dir: Path, *, scope: str, pilot_scope_sha256: str | None = None
+    ) -> object:
+        captured["projection"] = (reports, report_dir, scope, pilot_scope_sha256)
         return sentinel_projection
 
     def fake_client(tracking_uri: str) -> object:
@@ -2514,7 +2588,8 @@ def test_publish_mlflow_cohort_emits_canonical_publication_summary(
 
     result = CliRunner().invoke(
         main,
-        _mlflow_publication_cli_args(reports_path, "reviewed"),
+        _mlflow_publication_cli_args(reports_path, "reviewed")
+        + (["--pilot-scope-sha256", pilot_scope_sha256] if pilot_scope_sha256 else []),
         catch_exceptions=False,
     )
 
@@ -2526,6 +2601,7 @@ def test_publish_mlflow_cohort_emits_canonical_publication_summary(
         sentinel_reports,
         captured["reports_path"],
         "reviewed",
+        pilot_scope_sha256,
     )
     assert captured["client_uri"] == "https://mlflow.example.com"
     assert captured["publish"] == (sentinel_projection, sentinel_client, "crux-benchmark")
@@ -2601,7 +2677,7 @@ def test_publish_mlflow_cohort_reports_noop_when_already_published(
     monkeypatch.setattr(
         mlflow_module,
         "build_mlflow_projection",
-        lambda reports, report_dir, *, scope: object(),
+        lambda reports, report_dir, *, scope, pilot_scope_sha256=None: object(),
     )
     monkeypatch.setattr(benchmark_module, "_build_mlflow_client", fake_client)
     monkeypatch.setattr(mlflow_module, "publish_mlflow_projection", fake_publish)
@@ -2709,8 +2785,10 @@ def test_publish_mlflow_cohort_projection_error_emits_canonical_failure(
     def unexpected_client(_tracking_uri: str) -> object:
         raise AssertionError("mlflow client must not be built for a projection failure")
 
-    def failing_project(_reports: object, _report_dir: Path, *, scope: str) -> object:
-        del scope
+    def failing_project(
+        _reports: object, _report_dir: Path, *, scope: str, pilot_scope_sha256: str | None = None
+    ) -> object:
+        del scope, pilot_scope_sha256
         raise MlflowProjectionError("required benchmark views are missing")
 
     monkeypatch.setenv("MLFLOW_TRACKING_URI", "https://mlflow.example.com")
@@ -2755,7 +2833,7 @@ def test_publish_mlflow_cohort_missing_tracking_uri_is_bounded_config_error(
     monkeypatch.setattr(
         mlflow_module,
         "build_mlflow_projection",
-        lambda reports, report_dir, *, scope: object(),
+        lambda reports, report_dir, *, scope, pilot_scope_sha256=None: object(),
     )
     monkeypatch.setattr(benchmark_module, "_build_mlflow_client", unexpected)
     monkeypatch.setattr(mlflow_module, "publish_mlflow_projection", unexpected)
@@ -2836,7 +2914,7 @@ def _stub_mlflow_publication_path(monkeypatch) -> None:
     monkeypatch.setattr(
         mlflow_module,
         "build_mlflow_projection",
-        lambda reports, report_dir, *, scope: object(),
+        lambda reports, report_dir, *, scope, pilot_scope_sha256=None: object(),
     )
     monkeypatch.setattr(benchmark_module, "_build_mlflow_client", unexpected)
     monkeypatch.setattr(mlflow_module, "publish_mlflow_projection", unexpected)
@@ -3005,7 +3083,7 @@ def test_publish_mlflow_cohort_disables_redirects_for_mlflow_requests(
     monkeypatch.setattr(
         mlflow_module,
         "build_mlflow_projection",
-        lambda reports, report_dir, *, scope: object(),
+        lambda reports, report_dir, *, scope, pilot_scope_sha256=None: object(),
     )
     monkeypatch.setattr(benchmark_module, "_build_mlflow_client", fake_client)
     monkeypatch.setattr(mlflow_module, "publish_mlflow_projection", fake_publish)
@@ -3046,7 +3124,7 @@ def test_publish_mlflow_cohort_missing_mlflow_dependency_is_bounded(
     monkeypatch.setattr(
         mlflow_module,
         "build_mlflow_projection",
-        lambda reports, report_dir, *, scope: object(),
+        lambda reports, report_dir, *, scope, pilot_scope_sha256=None: object(),
     )
     monkeypatch.setattr(mlflow_module, "publish_mlflow_projection", unexpected)
 
@@ -3090,7 +3168,7 @@ def test_publish_mlflow_cohort_half_broken_mlflow_install_is_bounded(
     monkeypatch.setattr(
         mlflow_module,
         "build_mlflow_projection",
-        lambda reports, report_dir, *, scope: object(),
+        lambda reports, report_dir, *, scope, pilot_scope_sha256=None: object(),
     )
     monkeypatch.setattr(mlflow_module, "publish_mlflow_projection", unexpected)
 
@@ -3141,7 +3219,7 @@ def test_publish_mlflow_cohort_client_construction_failure_is_bounded(
     monkeypatch.setattr(
         mlflow_module,
         "build_mlflow_projection",
-        lambda reports, report_dir, *, scope: object(),
+        lambda reports, report_dir, *, scope, pilot_scope_sha256=None: object(),
     )
     monkeypatch.setattr(mlflow_module, "publish_mlflow_projection", unexpected)
 
@@ -3186,7 +3264,7 @@ def test_publish_mlflow_cohort_run_conflict_emits_bounded_code_without_secrets(
     monkeypatch.setattr(
         mlflow_module,
         "build_mlflow_projection",
-        lambda reports, report_dir, *, scope: object(),
+        lambda reports, report_dir, *, scope, pilot_scope_sha256=None: object(),
     )
     monkeypatch.setattr(benchmark_module, "_build_mlflow_client", lambda _uri: object())
     monkeypatch.setattr(mlflow_module, "publish_mlflow_projection", failing_publish)

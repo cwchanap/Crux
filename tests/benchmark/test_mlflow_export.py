@@ -1690,3 +1690,47 @@ def test_real_client_publish_fails_when_artifact_put_redirects(tmp_path: Path) -
         assert len(state.artifact_puts) == len(REPORT_ARTIFACT_NAMES)
         assert state.artifacts == stale
         assert [update["status"] for update in state.run_updates] == ["FAILED"]
+
+
+@pytest.mark.parametrize("tag_first", [False, True])
+def test_changing_pilot_group_conflicts_with_finished_cohort(
+    tmp_path: Path, mlflow_entities_stub: type, tag_first: bool
+) -> None:
+    reports = _reports()
+    directory = _report_dir(tmp_path)
+    untagged = build_mlflow_projection(reports, directory, scope="pilot")
+    tagged = build_mlflow_projection(reports, directory, scope="pilot", pilot_scope_sha256="a" * 64)
+    first, second = (tagged, untagged) if tag_first else (untagged, tagged)
+    assert build_matching_runs_filter(first.tags) == build_matching_runs_filter(second.tags)
+    client = _FakeClient(_FakePage([]))
+    result = _publish(first, client)
+    client.page = _FakePage([_matching_run(result.projection_sha256, "FINISHED")])
+    with pytest.raises(MlflowPublicationError) as raised:
+        _publish(second, client)
+    assert raised.value.code == "run_conflict"
+    assert len(client.created_runs) == 1
+
+
+def test_artifact_staging_rejects_duplicate_names_before_any_copy(tmp_path: Path) -> None:
+    from src.benchmark.mlflow_export import _stage_verified_artifacts
+
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    artifacts = []
+    for directory in ("first", "second"):
+        path = tmp_path / directory / "summary.json"
+        path.parent.mkdir()
+        content = directory.encode()
+        path.write_bytes(content)
+        artifacts.append(PublishedArtifact(path, sha256_hex(content)))
+    with pytest.raises(MlflowPublicationError) as raised:
+        _stage_verified_artifacts(tuple(artifacts), stage)
+    assert raised.value.code == "artifact_upload_failed"
+    assert list(stage.iterdir()) == []
+
+
+def test_invalid_pilot_group_is_a_projection_error(tmp_path: Path) -> None:
+    with pytest.raises(MlflowProjectionError, match="invalid pilot scope digest"):
+        build_mlflow_projection(
+            _reports(), _report_dir(tmp_path), scope="pilot", pilot_scope_sha256="bad"
+        )

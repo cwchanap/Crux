@@ -1,0 +1,302 @@
+"""End-to-end publication of the seven pair directories with synthetic final evidence."""
+
+from decimal import Decimal
+
+import pytest
+
+from src.benchmark.backend_identity import canonical_json_bytes, sha256_hex, strict_json_loads
+from src.benchmark.mlflow_export import (
+    MlflowProjectionError,
+    MlflowPublicationError,
+    build_matching_runs_filter,
+)
+from src.benchmark.published_comparison import COMPARISON_SCHEMA
+from src.benchmark.stem_pilot_inputs import (
+    PREPARED_INPUT_SCHEMA,
+    RANKED_SIMFILE_IDS,
+    REFERENCE_MANIFEST_SHA256,
+    SCOPE_SHA256,
+    TIMING_MANIFEST_SHA256,
+)
+from src.benchmark.stem_pilot_mlflow import (
+    BACKENDS,
+    COHORT_LABELS,
+    PAIR_FILES,
+    PAIRS,
+    VIEW_IDS,
+    build_stem_pilot_projection,
+    staged_summary_snapshot,
+)
+from tests.benchmark.test_mlflow_export import (
+    _FakeClient,
+    _FakePage,
+    _matching_run,
+    _publish,
+)
+from tests.benchmark.test_mlflow_export import (
+    mlflow_entities_stub as mlflow_entities_stub,
+)
+
+
+def _digest(label):
+    return sha256_hex(label.encode())
+
+
+def _write(path, value):
+    content = canonical_json_bytes(value)
+    path.write_bytes(content)
+    return sha256_hex(content)
+
+
+@pytest.fixture
+def evidence(tmp_path):
+    comparisons, prepared = tmp_path / "comparisons", tmp_path / "prepared"
+    members = [{"rank": rank, "simfile_id": i} for rank, i in enumerate(RANKED_SIMFILE_IDS, 1)]
+    manifests = {}
+    for view, view_id in VIEW_IDS.items():
+        directory = prepared / view
+        directory.mkdir(parents=True)
+        header = {
+            "schema": PREPARED_INPUT_SCHEMA,
+            "members": members,
+            "input_view_id": view_id,
+            "scope_sha256": SCOPE_SHA256,
+            "reference_manifest_sha256": REFERENCE_MANIFEST_SHA256,
+            "timing_manifest_sha256": TIMING_MANIFEST_SHA256,
+        }
+        derived = view != "full_mix"
+        if derived:
+            header["separator_lock_sha256"] = _digest(view)
+        rows, metrics = [], []
+        for member in members:
+            source = _digest(str(member["simfile_id"]))
+            digest = _digest(source + view)
+            row = {
+                **member,
+                "input_manifest": {
+                    "schema": "crux.input-view-manifest/v1",
+                    "source_audio_id": str(member["simfile_id"]),
+                    "source_audio_sha256": source,
+                    "source_path": f"sha256/{source[:2]}/{source}",
+                    "input_audio_path": f"audio/{digest}.wav",
+                    "input_audio_sha256": digest,
+                    "input_view_id": view_id,
+                },
+            }
+            rows.append(row)
+            metrics.append(
+                {
+                    **row,
+                    "disposition": "ready",
+                    "cold_separation_seconds": 2 if derived else None,
+                    "cache_hit": False if derived else None,
+                    "stem_bytes": 100 if derived else None,
+                    "stem_sha256": digest if derived else None,
+                    "qc": {} if derived else None,
+                    "canonical_bytes": 100,
+                }
+            )
+        manifests[view] = _write(
+            directory / "prepared-input-manifest.json", {**header, "rows": rows}
+        )
+        _write(
+            directory / "preparation-metrics.json",
+            {"header": header, "rows": metrics, "prepared_manifest_sha256": manifests[view]},
+        )
+    models = {}
+    for label in COHORT_LABELS:
+        family, view = label.split("_", 1)
+        models[label] = {
+            "model_id": family,
+            "cohort_id": label,
+            "backend_id": BACKENDS[family],
+            "input_view_id": VIEW_IDS[view],
+            "model_lock_sha256": _digest(family),
+            "prepared_input_manifest_sha256": manifests[view],
+            "inference_config_sha256": _digest(label),
+            "snapshot_sha256": _digest(label),
+            "runtime_sha256": _digest(family),
+            "separator_lock_sha256": None if view == "full_mix" else _digest(view),
+            "overall_status": "partial",
+            "population": {
+                "total_count": 30,
+                "success_count": 29,
+                "failed_count": 1,
+                "skipped_count": 0,
+                "quarantined_count": 0,
+            },
+            "runtime": {"measured_wall_time_sec": 5},
+        }
+    ids = sorted((str(i) for i in RANKED_SIMFILE_IDS[:-1]), key=int)
+    for left, right in PAIRS:
+        pair = f"{left}_vs_{right}"
+        directory = comparisons / pair
+        directory.mkdir(parents=True)
+        same_model = left.split("_", 1)[0] == right.split("_", 1)[0]
+        row = {
+            "mode": "raw",
+            "tolerance_ms": 50,
+            "pairable_song_count": len(ids),
+            "delta": {"f1": Decimal("0.02")},
+        }
+        summary = {
+            "schema": COMPARISON_SCHEMA,
+            "identity": {
+                "scope_sha256": SCOPE_SHA256,
+                "mode": "same-model" if same_model else "same-input",
+                "reference_manifest_sha256": REFERENCE_MANIFEST_SHA256,
+                "reference_timing_manifest_sha256": TIMING_MANIFEST_SHA256,
+            },
+            "models": {left: models[left], right: models[right]},
+            "pairing": {
+                "paired_ids": ids,
+                "paired_song_row_count": len(ids),
+                "paired_class_row_count": 0,
+                "pairable_success_intersection": len(ids),
+            },
+            "primary": row,
+            "supporting_raw": [{**row, "tolerance_ms": 30}, {**row, "tolerance_ms": 100}],
+            "aligned_diagnostics": [
+                {**row, "mode": "aligned", "tolerance_ms": t} for t in (30, 50, 100)
+            ],
+            "decision": {
+                "defined_ids": ids,
+                "undefined_ids": [],
+                "undefined": 0,
+                "wins": len(ids),
+                "ties": 0,
+                "losses": 0,
+                "outcome": "pass" if same_model else None,
+                "defined_primary": row,
+            },
+        }
+        _write(directory / "summary.json", summary)
+        (directory / "summary.md").write_text(f"{pair} summary\n")
+        header = f"simfile_id,mode,tolerance_ms,{left}_f1,{right}_f1,delta_f1\n"
+        (directory / "paired_per_song.csv").write_text(
+            header + "".join(f"{i},raw,50,0.1,0.2,0.1\n" for i in ids)
+        )
+        (directory / "paired_per_class.csv").write_text(header)
+    return comparisons, prepared
+
+
+@pytest.mark.usefixtures("mlflow_entities_stub")
+def test_publish_verify_and_repeat_summary(evidence):
+    comparisons, prepared = evidence
+    with staged_summary_snapshot(comparisons, prepared) as stage:
+        projection = build_stem_pilot_projection(stage)
+        assert projection.metrics["preparation.spleeter.observed_cold_separation_seconds"] == 60
+        assert projection.metrics["oaf_spleeter.observed_separator_plus_model_seconds"] == 65
+        assert projection.metrics["muscriptor_spleeter.observed_separator_plus_model_seconds"] == 65
+        client = _FakeClient(_FakePage([]))
+        first = _publish(projection, client)
+        assert first.created
+        assert client.searches[0]["filter_string"] == build_matching_runs_filter(
+            projection.tags, projection.search_tag_keys
+        )
+        assert "crux.cohort_id" not in client.searches[0]["filter_string"]
+        assert "crux.comparison_id" in client.searches[0]["filter_string"]
+        assert len(client.stored_artifacts) == 35
+        for left, right in PAIRS:
+            pair = f"{left}_vs_{right}"
+            for name in PAIR_FILES:
+                assert (
+                    client.stored_artifacts[f"crux-reports/{pair}__{name}"]
+                    == (comparisons / pair / name).read_bytes()
+                )
+    with staged_summary_snapshot(comparisons, prepared) as stage:
+        copy = build_stem_pilot_projection(stage)
+        assert projection.tags == copy.tags
+        client.page = _FakePage(
+            [_matching_run(first.projection_sha256, "FINISHED", run_id=first.run_id)]
+        )
+        again = _publish(copy, client)
+        assert again.status == "already_published" and again.run_id == first.run_id
+
+
+@pytest.mark.usefixtures("mlflow_entities_stub")
+def test_changed_cost_distinguishes_summaries_and_changed_comparison_conflicts(evidence):
+    comparisons, prepared = evidence
+    with staged_summary_snapshot(comparisons, prepared) as stage:
+        original = build_stem_pilot_projection(stage)
+    cost_file = prepared / "spleeter" / "preparation-metrics.json"
+    costs = strict_json_loads(cost_file.read_bytes())
+    costs["rows"][0]["cold_separation_seconds"] += 1
+    _write(cost_file, costs)
+    with staged_summary_snapshot(comparisons, prepared) as stage:
+        revised = build_stem_pilot_projection(stage)
+        assert original.tags["crux.pilot_scope_sha256"] == revised.tags["crux.pilot_scope_sha256"]
+        assert original.tags["crux.comparison_id"] != revised.tags["crux.comparison_id"]
+        client = _FakeClient(_FakePage([]), artifact_error=OSError("interrupted"))
+        with pytest.raises(MlflowPublicationError) as raised:
+            _publish(revised, client)
+        assert raised.value.code == "artifact_upload_failed"
+        client.page = _FakePage([_matching_run(revised.tags["crux.projection_sha256"], "FAILED")])
+        assert _publish(revised, client).created
+    pair = "_vs_".join(PAIRS[0])
+    (comparisons / pair / "summary.md").write_text("different generated rendering")
+    with staged_summary_snapshot(comparisons, prepared) as stage:
+        changed = build_stem_pilot_projection(stage)
+        assert changed.tags["crux.comparison_id"] == revised.tags["crux.comparison_id"]
+        client.page = _FakePage([_matching_run(revised.tags["crux.projection_sha256"], "FINISHED")])
+        with pytest.raises(MlflowPublicationError) as raised:
+            _publish(changed, client)
+        assert raised.value.code == "run_conflict"
+
+
+@pytest.mark.parametrize("mutation", ["manifest", "pending", "status", "empty", "labels"])
+def test_summary_rejects_incomplete_or_crosswired_evidence(evidence, mutation):
+    comparisons, prepared = evidence
+    left, right = PAIRS[0]
+    with staged_summary_snapshot(comparisons, prepared) as stage:
+        path = stage / (
+            f"{left}_vs_{right}__summary.json"
+            if mutation in ("status", "empty", "labels")
+            else "spleeter__preparation-metrics.json"
+        )
+        payload = strict_json_loads(path.read_bytes())
+        if mutation == "manifest":
+            payload["prepared_manifest_sha256"] = "0" * 64
+        elif mutation == "pending":
+            payload["rows"][0]["disposition"] = "pending"
+        elif mutation == "status":
+            payload["models"][left]["overall_status"] = "failed"
+        elif mutation == "empty":
+            payload["pairing"].update(paired_ids=[], pairable_success_intersection=0)
+        else:
+            payload["models"][right]["input_view_id"] = VIEW_IDS["htdemucs"]
+        _write(path, payload)
+        with pytest.raises(MlflowProjectionError):
+            build_stem_pilot_projection(stage)
+
+
+def test_snapshot_bound_pipeline_timing(evidence):
+    comparisons, prepared = evidence
+    timings = {
+        label: {
+            "snapshot_sha256": _digest(label),
+            "final_run_wall_seconds": 10,
+            "scoring_wall_seconds": None,
+        }
+        for label in COHORT_LABELS
+    }
+    _write(comparisons / "pipeline-metrics.json", timings)
+    with staged_summary_snapshot(comparisons, prepared) as stage:
+        projection = build_stem_pilot_projection(stage)
+        assert len(projection.artifacts) == 36
+        assert projection.metrics["oaf_spleeter.runtime.final_run_wall_seconds"] == 10
+        assert "oaf_spleeter.runtime.scoring_wall_seconds" not in projection.metrics
+        timings["oaf_spleeter"]["snapshot_sha256"] = "0" * 64
+        _write(stage / "pipeline-metrics.json", timings)
+        with pytest.raises(MlflowProjectionError, match="timing lineage"):
+            build_stem_pilot_projection(stage)
+
+
+def test_summary_rejects_song_csv_from_another_generation(evidence):
+    comparisons, prepared = evidence
+    pair = "_vs_".join(PAIRS[0])
+    path = comparisons / pair / "paired_per_song.csv"
+    path.write_text(path.read_text().replace(",0.1\n", ",-0.1\n", 1))
+    with staged_summary_snapshot(comparisons, prepared) as stage:
+        with pytest.raises(MlflowProjectionError, match="does not match paired song"):
+            build_stem_pilot_projection(stage)

@@ -31,13 +31,15 @@ from src.benchmark.corpus_manifest import (
     publish_manifest,
     render_manifest,
 )
-from src.benchmark.oaf_corpus_run import OAF_FULL_MIX_INPUT_VIEW_ID
+from src.benchmark.input_view import (
+    FULL_MIX_INPUT_VIEW_ID,
+    HTDEMUCS_INPUT_VIEW_ID,
+    SPLEETER_INPUT_VIEW_ID,
+)
 from src.benchmark.prediction_artifact import PredictionArtifactError, read_prediction_artifact
 from src.benchmark.reviewed_subset import load_reviewed_subset_manifest
 from src.benchmark.separation_pilot import (
-    HTDEMUCS_INPUT_VIEW_ID,
     SEPARATION_RUN_SCHEMA,
-    SPLEETER_INPUT_VIEW_ID,
     parse_oaf_separation_run,
 )
 
@@ -57,7 +59,7 @@ _COMMIT_RE = re.compile(r"[0-9a-f]{40}\Z")
 _RUN_ID_RE = re.compile(r"oaf-separation-[0-9a-f]{16}\Z")
 _CORPUS_VERSION_RE = re.compile(r"sha256:[0-9a-f]{64}\Z")
 _VIEW_IDS = {
-    "full_mix": OAF_FULL_MIX_INPUT_VIEW_ID,
+    "full_mix": FULL_MIX_INPUT_VIEW_ID,
     "spleeter": SPLEETER_INPUT_VIEW_ID,
     "htdemucs": HTDEMUCS_INPUT_VIEW_ID,
 }

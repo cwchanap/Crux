@@ -6,9 +6,10 @@ from pathlib import Path
 
 import pytest
 
-from src.benchmark.backend_identity import BackendDescriptor
+from src.benchmark.backend_identity import BackendDescriptor, StrictJsonError
 from src.benchmark.backends.base import CanonicalAudio, NativePrediction
 from src.benchmark.backends.muscriptor import MuscriptorBackendError
+from src.benchmark.input_view import HTDEMUCS_INPUT_VIEW_ID, SPLEETER_INPUT_VIEW_ID
 from src.benchmark.muscriptor_corpus_run import (
     MUSCRIPTOR_ADAPTER_REVISION,
     MUSCRIPTOR_BACKEND_ERROR_POLICY,
@@ -128,6 +129,27 @@ def test_inference_config_contains_frozen_lock_semantics_and_hashes() -> None:
     assert inference_config_sha256({**payload, "dtype": "float16"}) != inference_config_sha256(
         payload
     )
+
+
+@pytest.mark.parametrize("view", [SPLEETER_INPUT_VIEW_ID, HTDEMUCS_INPUT_VIEW_ID])
+def test_derived_view_config_requires_exact_separator_lock_identity(view):
+    lock = _lock()
+    descriptor = _expected_muscriptor_descriptor(lock)
+    full_mix = build_inference_config(lock, descriptor, SHA_A)
+    derived = build_inference_config(
+        lock, descriptor, SHA_A, input_view_id=view, separator_lock_sha256=SHA_B
+    )
+    assert derived == {**full_mix, "input_view_id": view, "separator_lock_sha256": SHA_B}
+    assert inference_config_sha256(derived) != inference_config_sha256(full_mix)
+    for invalid in (
+        {**full_mix, "input_view_id": view},
+        {**full_mix, "separator_lock_sha256": SHA_B},
+        {**derived, "separator_lock_sha256": "bad"},
+        {**derived, "input_view_id": "other"},
+        {**derived, "extra": SHA_A},
+    ):
+        with pytest.raises(StrictJsonError):
+            inference_config_sha256(invalid)
 
 
 def test_snapshot_sorts_unique_items_and_reconciles_complete_counts() -> None:
@@ -539,3 +561,56 @@ def test_backend_error_policy_keeps_item_local_and_poison_paths_closed() -> None
         "worker_protocol_failed",
         "poison",
     )
+
+
+def test_prepared_runtime_environment_uses_selected_device_and_binds_resume(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    from src.benchmark import muscriptor_corpus_run as runner
+    from src.benchmark.backend_identity import canonical_json_bytes, sha256_hex
+
+    devices = []
+    torch = SimpleNamespace(
+        __version__="2.6.0+cu124",
+        version=SimpleNamespace(cuda="12.4"),
+        cuda=SimpleNamespace(
+            is_available=lambda: True,
+            get_device_name=lambda device: devices.append(device) or "Tesla T4",
+            get_device_capability=lambda device: (7, 5),
+        ),
+        backends=SimpleNamespace(cudnn=SimpleNamespace(version=lambda: 90100)),
+    )
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setattr(
+        runner.subprocess, "run", lambda *a, **kw: SimpleNamespace(stdout="550.42\n")
+    )
+    environment = runner._measure_runtime_environment("cuda:1")
+    assert devices == ["cuda:1"]
+    assert environment["device_name"] == "Tesla T4"
+    assert environment["compute_capability"] == [7, 5]
+    assert environment["nvidia_driver_version"] == "550.42"
+    assert environment["cuda_version"] == "12.4"
+    snapshot = {
+        "schema": MUSCRIPTOR_CORPUS_RUN_SCHEMA,
+        "run_id": "test",
+        "prepared_input_manifest_sha256": SHA_A,
+        "runtime_environment": environment,
+        "device": "cuda:1",
+        "environment_sha256": sha256_hex(canonical_json_bytes(environment)),
+    }
+    parsed = parse_muscriptor_corpus_run(render_muscriptor_corpus_run(snapshot))
+    assert runner._resume_snapshot_matches_header(parsed, snapshot)
+    changed_environment = {**environment, "torch_version": "2.7.0"}
+    changed = {**snapshot, "runtime_environment": changed_environment}
+    with pytest.raises(StrictJsonError, match="runtime_environment"):
+        render_muscriptor_corpus_run(changed)
+    changed["environment_sha256"] = sha256_hex(canonical_json_bytes(changed_environment))
+    assert not runner._resume_snapshot_matches_header(parsed, changed)
+    torch.cuda.is_available = lambda: False
+    with pytest.raises(RuntimeError, match="cuda is unavailable"):
+        runner._measure_runtime_environment("cuda")
+    cpu = runner._measure_runtime_environment("cpu")
+    assert cpu["device"] == "cpu" and cpu["compute_capability"] is None
+    assert cpu["nvidia_driver_version"] is None
+    assert devices == ["cuda:1"]

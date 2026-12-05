@@ -19,7 +19,11 @@ from src.benchmark.backend_identity import (
     canonical_json_bytes,
 )
 from src.benchmark.cohort_scoring import SCORING_VERSION, CohortIdentity
-from src.benchmark.oaf_corpus_run import OAF_FULL_MIX_INPUT_VIEW_ID
+from src.benchmark.input_view import (
+    FULL_MIX_INPUT_VIEW_ID,
+    HTDEMUCS_INPUT_VIEW_ID,
+    SPLEETER_INPUT_VIEW_ID,
+)
 from src.benchmark.published_comparison import (
     ComparisonIntegrityError,
     PublishedRunEvidence,
@@ -47,12 +51,10 @@ from src.benchmark.taxonomy import DTX_LANE_MAP_VERSION, TAXONOMY_VERSION
 SEPARATION_COMPARISON_SCHEMA = "crux.oaf-separation-comparison/v1"
 SEPARATION_COMPARISON_TITLE = "HPA-328 OaF Separation Published Comparison"
 SEPARATION_RUN_SCHEMA = "crux.oaf-separation-run/v1"
-SPLEETER_INPUT_VIEW_ID = "crux.oaf-spleeter4-drums-mono44k1-pcm16/v1"
-HTDEMUCS_INPUT_VIEW_ID = "crux.oaf-htdemucs-drums-mono44k1-pcm16/v1"
 _SIX_PLACES = Decimal("0.000001")
 _MODES = {"raw": 0, "aligned": 1}
 _VIEW_IDS = {
-    "full_mix": OAF_FULL_MIX_INPUT_VIEW_ID,
+    "full_mix": FULL_MIX_INPUT_VIEW_ID,
     "spleeter": SPLEETER_INPUT_VIEW_ID,
     "htdemucs": HTDEMUCS_INPUT_VIEW_ID,
 }

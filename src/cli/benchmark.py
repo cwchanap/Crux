@@ -19,6 +19,7 @@ from runtime.oaf_tf1.model import load_model_config
 
 if TYPE_CHECKING:
     from src.benchmark.idm_pilot_run import IdmFullMixSmokeOutcome, IdmPilotRunOutcome
+    from src.benchmark.mlflow_export import MlflowProjection
     from src.benchmark.oaf_corpus_run import OafCorpusBackend
 
 from src.benchmark.artifact_io import read_regular_file_no_follow
@@ -676,6 +677,72 @@ def build_reference_set_command(
         ctx.exit(outcome.exit_code)
 
 
+@benchmark.command("prepare-stem-pilot-inputs")
+@click.option("--scope", type=click.Path(path_type=Path, dir_okay=False), required=True)
+@click.option(
+    "--reference-manifest", type=click.Path(path_type=Path, dir_okay=False), required=True
+)
+@click.option("--timing-manifest", type=click.Path(path_type=Path, dir_okay=False), required=True)
+@click.option("--cache-dir", type=click.Path(path_type=Path, file_okay=False), required=True)
+@click.option("--output-root", type=click.Path(path_type=Path, file_okay=False), required=True)
+@click.option("--spleeter-lock", type=click.Path(path_type=Path, dir_okay=False), required=True)
+@click.option(
+    "--spleeter-interpreter", type=click.Path(path_type=Path, dir_okay=False), required=True
+)
+@click.option(
+    "--spleeter-model-root", type=click.Path(path_type=Path, file_okay=False), required=True
+)
+@click.option("--htdemucs-lock", type=click.Path(path_type=Path, dir_okay=False), required=True)
+@click.option(
+    "--htdemucs-interpreter", type=click.Path(path_type=Path, dir_okay=False), required=True
+)
+@click.option(
+    "--htdemucs-model-root", type=click.Path(path_type=Path, file_okay=False), required=True
+)
+@click.option("--limit", type=click.IntRange(min=1, max=30), help="Select the first N ranked IDs.")
+def prepare_stem_pilot_inputs_command(
+    scope: Path,
+    reference_manifest: Path,
+    timing_manifest: Path,
+    cache_dir: Path,
+    output_root: Path,
+    spleeter_lock: Path,
+    spleeter_interpreter: Path,
+    spleeter_model_root: Path,
+    htdemucs_lock: Path,
+    htdemucs_interpreter: Path,
+    htdemucs_model_root: Path,
+    limit: int | None,
+) -> None:
+    """Prepare all three input views for the frozen September stem pilot."""
+    from src.benchmark.stem_pilot_inputs import prepare_stem_pilot_inputs
+
+    try:
+        manifests = prepare_stem_pilot_inputs(
+            scope=scope,
+            reference_manifest=reference_manifest,
+            timing_manifest=timing_manifest,
+            cache_dir=cache_dir,
+            output_root=output_root,
+            spleeter_lock=spleeter_lock,
+            spleeter_interpreter=spleeter_interpreter,
+            spleeter_model_root=spleeter_model_root,
+            htdemucs_lock=htdemucs_lock,
+            htdemucs_interpreter=htdemucs_interpreter,
+            htdemucs_model_root=htdemucs_model_root,
+            limit=limit,
+        )
+    except (OSError, RuntimeError, ValueError) as error:
+        raise click.ClickException(str(error)) from error
+    standard_output = click.get_binary_stream("stdout")
+    standard_output.write(
+        canonical_json_bytes(
+            {view: str(path) for view, path in manifests.items()}, trailing_newline=True
+        )
+    )
+    standard_output.flush()
+
+
 @benchmark.command("run-oaf-corpus")
 @click.option(
     "--backend",
@@ -738,6 +805,12 @@ def build_reference_set_command(
     multiple=True,
 )
 @click.option("--resume", is_flag=True)
+@click.option(
+    "--prepared-input-manifest",
+    "prepared_input_manifest_path",
+    type=click.Path(path_type=Path, dir_okay=False),
+    help="Use the input view and default membership from this stem-pilot manifest.",
+)
 @click.pass_context
 def run_oaf_corpus_command(
     ctx: click.Context,
@@ -752,6 +825,7 @@ def run_oaf_corpus_command(
     python311: Path | None,
     runtime_root: Path | None,
     checkpoint_cache: Path | None,
+    prepared_input_manifest_path: Path | None,
 ) -> None:
     """Run the validated OaF backend over an HPA-324 corpus scope."""
     from src.benchmark.oaf_corpus_run import (
@@ -774,6 +848,8 @@ def run_oaf_corpus_command(
             python311=python311,
             runtime_root=runtime_root,
             checkpoint_cache=checkpoint_cache,
+            crux_commit=_current_crux_commit() if prepared_input_manifest_path else None,
+            prepared_input_manifest_path=prepared_input_manifest_path,
         )
     except OafCorpusBackendOptionsError as error:
         raise click.UsageError(str(error)) from error
@@ -858,6 +934,12 @@ def run_oaf_corpus_command(
         "including after a schema change."
     ),
 )
+@click.option(
+    "--prepared-input-manifest",
+    "prepared_input_manifest_path",
+    type=click.Path(path_type=Path, dir_okay=False),
+    help="Use the input view and default membership from this stem-pilot manifest.",
+)
 @click.pass_context
 def run_muscriptor_corpus_command(
     ctx: click.Context,
@@ -868,6 +950,7 @@ def run_muscriptor_corpus_command(
     include_simfile_ids: tuple[int, ...],
     exclude_simfile_ids: tuple[int, ...],
     resume: bool,
+    prepared_input_manifest_path: Path | None,
 ) -> None:
     """Run the frozen MuScriptor backend over an HPA-324 corpus scope."""
     from src.benchmark.muscriptor_corpus_run import (
@@ -885,6 +968,8 @@ def run_muscriptor_corpus_command(
             include_simfile_ids=include_simfile_ids,
             exclude_simfile_ids=exclude_simfile_ids,
             resume=resume,
+            crux_commit=_current_crux_commit() if prepared_input_manifest_path else None,
+            prepared_input_manifest_path=prepared_input_manifest_path,
         )
     except (TypeError, ValueError) as error:
         outcome = MuscriptorCorpusRunOutcome(
@@ -1600,18 +1685,28 @@ def score_muscriptor_reviewed_subset_command(
 
 @benchmark.command("compare-oaf-muscriptor")
 @click.option(
+    "--left-run",
     "--oaf-run",
-    "oaf_run_path",
+    "left_run_path",
     type=click.Path(path_type=Path, exists=True, dir_okay=False),
     required=True,
-    help="Required path to a persisted crux.oaf-corpus-run/v1 run.json snapshot.",
+    help="Persisted run.json for the left model or view.",
 )
 @click.option(
+    "--right-run",
     "--muscriptor-run",
-    "muscriptor_run_path",
+    "right_run_path",
     type=click.Path(path_type=Path, exists=True, dir_okay=False),
     required=True,
-    help="Required path to a persisted crux.muscriptor-corpus-run/v1 run.json snapshot.",
+    help="Persisted run.json for the right model or view.",
+)
+@click.option("--left-label", default="oaf", show_default=True)
+@click.option("--right-label", default="muscriptor", show_default=True)
+@click.option(
+    "--mode",
+    type=click.Choice(("same-input", "same-model")),
+    default="same-input",
+    show_default=True,
 )
 @click.option(
     "--manifest",
@@ -1640,15 +1735,25 @@ def score_muscriptor_reviewed_subset_command(
     default=None,
     help="Optional accepted HPA-327 subset manifest.",
 )
+@click.option(
+    "--scope",
+    "scope_path",
+    type=click.Path(path_type=Path, exists=True, dir_okay=False),
+    help="Frozen September pilot scope for comparing the exact 30 candidates.",
+)
 def compare_oaf_muscriptor_command(
-    oaf_run_path: Path,
-    muscriptor_run_path: Path,
+    left_run_path: Path,
+    right_run_path: Path,
+    left_label: str,
+    right_label: str,
+    mode: str,
     reference_manifest_path: Path,
     timing_manifest_path: Path,
     output_dir: Path,
     subset_manifest_path: Path | None,
+    scope_path: Path | None,
 ) -> None:
-    """Join published OaF and MuScriptor HPA-325 reports without re-scoring."""
+    """Compare two published model or input-view cohorts."""
     from src.benchmark.muscriptor_comparison import (
         ComparisonIntegrityError,
         ComparisonRequest,
@@ -1658,12 +1763,16 @@ def compare_oaf_muscriptor_command(
     try:
         outcome = compare_oaf_muscriptor(
             ComparisonRequest(
-                oaf_run_path=oaf_run_path,
-                muscriptor_run_path=muscriptor_run_path,
+                left_run_path=left_run_path,
+                right_run_path=right_run_path,
+                left_label=left_label,
+                right_label=right_label,
+                mode=mode,
                 reference_manifest_path=reference_manifest_path,
                 timing_manifest_path=timing_manifest_path,
                 output_dir=output_dir,
                 subset_manifest_path=subset_manifest_path,
+                scope_path=scope_path,
             )
         )
     except (ComparisonIntegrityError, OSError, TypeError, ValueError) as error:
@@ -1835,6 +1944,33 @@ def _build_mlflow_client(tracking_uri: str) -> object:
         raise MlflowPublicationError("invalid_config") from error
 
 
+def _publish_mlflow(projection: MlflowProjection, experiment_name: str) -> None:
+    from src.benchmark.mlflow_export import (
+        MlflowPublicationError,
+        mlflow_insecure_tls_configured,
+        mlflow_redirects_disabled,
+        publish_mlflow_projection,
+        validate_tracking_uri,
+    )
+
+    try:
+        tracking_uri = validate_tracking_uri(
+            os.environ.get("MLFLOW_TRACKING_URI", ""),
+            insecure_tls=mlflow_insecure_tls_configured(),
+        )
+        with contextlib.redirect_stdout(io.StringIO()), mlflow_redirects_disabled():
+            client = _build_mlflow_client(tracking_uri)
+            publication = publish_mlflow_projection(
+                projection,
+                client=client,
+                experiment_name=experiment_name,
+            )
+    except MlflowPublicationError as error:
+        _emit_mlflow_publication_failure(error.code, error.message)
+        raise click.exceptions.Exit(2)
+    click.echo(canonical_json_bytes(asdict(publication)).decode("utf-8"))
+
+
 @benchmark.command("publish-mlflow-cohort")
 @click.option(
     "--reports",
@@ -1850,6 +1986,9 @@ def _build_mlflow_client(tracking_uri: str) -> object:
     help="Required benchmark display scope for the published run.",
 )
 @click.option(
+    "--pilot-scope-sha256", help="Group this cohort by the frozen September pilot scope digest."
+)
+@click.option(
     "--experiment",
     "experiment_name",
     type=str,
@@ -1860,18 +1999,14 @@ def _build_mlflow_client(tracking_uri: str) -> object:
 def publish_mlflow_cohort_command(
     reports_path: Path,
     scope: str,
+    pilot_scope_sha256: str | None,
     experiment_name: str,
 ) -> None:
     """Publish one canonical cohort report as an idempotent MLflow run."""
     from src.benchmark.mlflow_export import (
         MlflowProjectionError,
-        MlflowPublicationError,
         build_mlflow_projection,
-        mlflow_insecure_tls_configured,
-        mlflow_redirects_disabled,
-        publish_mlflow_projection,
         staged_report_snapshot,
-        validate_tracking_uri,
     )
     from src.benchmark.reports import ReportIntegrityError, load_published_cohort_reports
 
@@ -1884,30 +2019,42 @@ def publish_mlflow_cohort_command(
             raise click.exceptions.Exit(2)
 
         try:
-            projection = build_mlflow_projection(reports, snapshot_dir, scope=scope)
+            projection = build_mlflow_projection(
+                reports, snapshot_dir, scope=scope, pilot_scope_sha256=pilot_scope_sha256
+            )
         except MlflowProjectionError:
             _emit_mlflow_publication_failure(
                 "projection_failed", _MLFLOW_PROJECTION_FAILURE_MESSAGE
             )
             raise click.exceptions.Exit(2)
 
-        try:
-            tracking_uri = validate_tracking_uri(
-                os.environ.get("MLFLOW_TRACKING_URI", ""),
-                insecure_tls=mlflow_insecure_tls_configured(),
-            )
-            with contextlib.redirect_stdout(io.StringIO()), mlflow_redirects_disabled():
-                client = _build_mlflow_client(tracking_uri)
-                publication = publish_mlflow_projection(
-                    projection,
-                    client=client,
-                    experiment_name=experiment_name,
-                )
-        except MlflowPublicationError as error:
-            _emit_mlflow_publication_failure(error.code, error.message)
-            raise click.exceptions.Exit(2)
+        _publish_mlflow(projection, experiment_name)
 
-    click.echo(canonical_json_bytes(asdict(publication)).decode("utf-8"))
+
+@benchmark.command("publish-stem-pilot-summary")
+@click.option("--comparison-root", type=click.Path(path_type=Path, file_okay=False), required=True)
+@click.option("--prepared-root", type=click.Path(path_type=Path, file_okay=False), required=True)
+@click.option(
+    "--experiment",
+    "experiment_name",
+    default=_DEFAULT_MLFLOW_EXPERIMENT,
+    show_default=True,
+    help="Target MLflow experiment name.",
+)
+def publish_stem_pilot_summary_command(
+    comparison_root: Path, prepared_root: Path, experiment_name: str
+) -> None:
+    """Publish the seven paired comparisons and shared preparation evidence to MLflow."""
+    from src.benchmark.mlflow_export import MlflowProjectionError
+    from src.benchmark.stem_pilot_mlflow import build_stem_pilot_projection, staged_summary_snapshot
+
+    try:
+        with staged_summary_snapshot(comparison_root, prepared_root) as snapshot:
+            projection = build_stem_pilot_projection(snapshot)
+            _publish_mlflow(projection, experiment_name)
+    except (MlflowProjectionError, OSError):
+        _emit_mlflow_publication_failure("projection_failed", "stem pilot evidence is invalid")
+        raise click.exceptions.Exit(2)
 
 
 @benchmark.command("run-oaf-separation-pilot")

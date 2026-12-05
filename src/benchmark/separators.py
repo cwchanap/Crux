@@ -1557,6 +1557,8 @@ def _hash_model_file_descriptor(
 def _build_separator_launch_environment(
     separator_id: str,
     model_root: Path,
+    *,
+    cuda_library_dirs: tuple[Path, ...] = (),
 ) -> dict[str, str]:
     """Build a policy overlay that removes ambient model-discovery inputs."""
     if separator_id not in _SEPARATOR_POLICIES:
@@ -1571,6 +1573,11 @@ def _build_separator_launch_environment(
         environment.pop(key, None)
     if separator_id == SPLEETER_SEPARATOR_ID:
         environment["MODEL_PATH"] = os.fspath(model_root)
+        if cuda_library_dirs:
+            library_paths = [os.fspath(path) for path in cuda_library_dirs]
+            if environment.get("LD_LIBRARY_PATH"):
+                library_paths.append(environment["LD_LIBRARY_PATH"])
+            environment["LD_LIBRARY_PATH"] = os.pathsep.join(library_paths)
     return environment
 
 
@@ -1629,6 +1636,28 @@ def _build_attested_separator_runtime(
                 "separator model root does not match the v2 lock",
             )
         launch_path = _model_root_launch_path(runtime_descriptor)
+        cuda_library_dirs: tuple[Path, ...] = ()
+        if lock.separator_id == SPLEETER_SEPARATOR_ID:
+            python_minor = ".".join(environment.python_version.split(".")[:2])
+            site_packages = (
+                interpreter.parent.parent / "lib" / f"python{python_minor}" / "site-packages"
+            )
+            # The GPU lock inventories the CUDA 11 wheels used by TensorFlow 2.12.
+            # Keep their search path confined to this separator's subprocess.
+            cuda_library_dirs = tuple(
+                sorted(
+                    {
+                        site_packages / Path(file.path).parent
+                        for dist in environment.distributions
+                        if dist.name.startswith("nvidia-") and dist.name.endswith("-cu11")
+                        for file in dist.files
+                        if file.root == "purelib"
+                        and file.path.startswith("nvidia/")
+                        and "/lib/" in file.path
+                        and ".so" in Path(file.path).name
+                    }
+                )
+            )
         runtime = AttestedSeparatorRuntime(
             interpreter=interpreter,
             lock=lock,
@@ -1636,7 +1665,9 @@ def _build_attested_separator_runtime(
             model_files=inventory,
             environment=environment,
             launch_environment=MappingProxyType(
-                _build_separator_launch_environment(lock.separator_id, launch_path)
+                _build_separator_launch_environment(
+                    lock.separator_id, launch_path, cuda_library_dirs=cuda_library_dirs
+                )
             ),
         )
         object.__setattr__(runtime, "model_root_fd", runtime_descriptor)
