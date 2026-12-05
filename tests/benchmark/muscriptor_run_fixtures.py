@@ -91,14 +91,16 @@ def _write_lock(tmp_path: Path) -> tuple[Path, Path, MuscriptorModelLock]:
     return lock_path, checkpoint_dir, lock
 
 
-def _manifests() -> tuple[LoadedReferenceSetManifest, LoadedReferenceTimingManifest]:
+def _manifests(
+    *, source_hash: str = SHA_A
+) -> tuple[LoadedReferenceSetManifest, LoadedReferenceTimingManifest]:
     rows = tuple(
         LoadedReferenceSetRow(
             source_row={
                 "selected_chart_key": f"{simfile_id}/chart.dtx",
                 "selected_chart_content_hash": SHA_A,
                 "source_audio_key": f"{simfile_id}/audio.wav",
-                "source_audio_content_hash": SHA_A,
+                "source_audio_content_hash": source_hash,
                 "source_endpoint_sha256": SHA_A,
                 "source_bucket": "simfile-dtx",
             },
@@ -132,7 +134,7 @@ def _manifests() -> tuple[LoadedReferenceSetManifest, LoadedReferenceTimingManif
     )
 
 
-def _mapping(simfile_id: int) -> ReferenceMappingResult:
+def _mapping(simfile_id: int, *, source_hash: str = SHA_A) -> ReferenceMappingResult:
     return map_reference_events(
         (
             NativeReferenceEvent(
@@ -140,7 +142,7 @@ def _mapping(simfile_id: int) -> ReferenceMappingResult:
                 selected_chart_key=f"{simfile_id}/chart.dtx",
                 selected_chart_content_hash=SHA_A,
                 source_audio_key=f"{simfile_id}/audio.wav",
-                source_audio_content_hash=SHA_A,
+                source_audio_content_hash=source_hash,
                 source_order=0,
                 measure=1,
                 position=0.0,
