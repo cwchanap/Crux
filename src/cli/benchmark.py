@@ -880,6 +880,8 @@ def run_oaf_corpus_command(
         payload["failure_code"] = outcome.failure_code
     if outcome.failure_detail is not None:
         payload["failure_detail"] = outcome.failure_detail
+    if outcome.scoring_wall_seconds is not None:
+        payload["scoring_wall_seconds"] = quantize_six(outcome.scoring_wall_seconds)
     standard_output = click.get_binary_stream("stdout")
     standard_output.write(canonical_json_bytes(payload, trailing_newline=True))
     standard_output.flush()
@@ -1010,6 +1012,8 @@ def run_muscriptor_corpus_command(
         "status": outcome.overall_status,
         "success_count": outcome.success_count,
     }
+    if outcome.scoring_wall_seconds is not None:
+        payload["scoring_wall_seconds"] = quantize_six(outcome.scoring_wall_seconds)
     standard_output = click.get_binary_stream("stdout")
     standard_output.write(canonical_json_bytes(payload, trailing_newline=True))
     standard_output.flush()
