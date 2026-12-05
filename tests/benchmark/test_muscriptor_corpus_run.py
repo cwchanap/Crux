@@ -594,6 +594,8 @@ def test_prepared_runtime_environment_uses_selected_device_and_binds_resume(monk
     snapshot = {
         "schema": MUSCRIPTOR_CORPUS_RUN_SCHEMA,
         "run_id": "test",
+        "include_simfile_ids": [],
+        "exclude_simfile_ids": [],
         "prepared_input_manifest_sha256": SHA_A,
         "runtime_environment": environment,
         "device": "cuda:1",

@@ -92,7 +92,11 @@ def test_prepared_run_scope_reports_recovery_and_prediction_identity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _, descriptor, _, _ = _install_seams(monkeypatch, tmp_path)
-    reference, _ = _manifests()
+    source = b"original mix"
+    source_sha = sha256_hex(source)
+    reference, _ = _manifests(source_hash=source_sha)
+    mappings = {sid: _mapping(sid, source_hash=source_sha) for sid in (10, 20, 30)}
+    monkeypatch.setattr(runner, "preflight_reference_mappings", lambda *args, **kwargs: mappings)
     monkeypatch.setattr(runner, "load_reference_set_manifest", lambda _: reference)
     monkeypatch.setattr(prepared, "RANKED_SIMFILE_IDS", (10, 20, 30))
     monkeypatch.setattr(prepared, "REFERENCE_MANIFEST_SHA256", SHA_A)
@@ -108,8 +112,6 @@ def test_prepared_run_scope_reports_recovery_and_prediction_identity(
         wav.setparams((1, 2, 44100, 0, "NONE", ""))
         wav.writeframes(b"\x00\x00" * 100)
     wav_bytes = audio_path.read_bytes()
-    source = b"original mix"
-    source_sha = sha256_hex(source)
     source_key = f"sha256/{source_sha[:2]}/{source_sha}"
     source_path = request.cache_dir / source_key
     source_path.parent.mkdir(parents=True)
@@ -198,7 +200,7 @@ def test_prepared_run_scope_reports_recovery_and_prediction_identity(
     )
     identity, _ = build_muscriptor_cohort_from_snapshot(
         snapshot,
-        mappings={sid: _mapping(sid) for sid in (10, 20)},
+        mappings=mappings,
         output_dir=request.output_dir,
     )
     reports = read_cohort_reports(partial.reports_path, expected_identity=identity)
