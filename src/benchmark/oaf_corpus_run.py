@@ -195,6 +195,7 @@ class OafCorpusRunOutcome:
     projected_full_wall_time_sec: float | None
     failure_code: str | None = None
     failure_detail: str | None = None
+    scoring_wall_seconds: float | None = None
 
     def __post_init__(self) -> None:
         if self.overall_status not in {"complete", "partial", "failed"}:
@@ -211,7 +212,7 @@ class OafCorpusRunOutcome:
             value = getattr(self, field)
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                 raise ValueError(f"{field} must be a nonnegative integer")
-        for field in ("aggregate_rtf", "projected_full_wall_time_sec"):
+        for field in ("aggregate_rtf", "projected_full_wall_time_sec", "scoring_wall_seconds"):
             value = getattr(self, field)
             if value is not None and (
                 isinstance(value, bool) or not isinstance(value, (float, int))
@@ -219,6 +220,8 @@ class OafCorpusRunOutcome:
                 raise TypeError(f"{field} must be a float or None")
             if value is not None and not math.isfinite(float(value)):
                 raise ValueError(f"{field} must be finite")
+        if self.scoring_wall_seconds is not None and self.scoring_wall_seconds < 0:
+            raise ValueError("scoring_wall_seconds must be nonnegative")
 
 
 # pylint: enable=too-many-instance-attributes
@@ -1207,8 +1210,10 @@ def _finalize_scoring_and_outcome(
         mappings=mappings or {},
         output_dir=resolved_output_dir,
     )
+    started = time.perf_counter() if "prepared_input_manifest_sha256" in snapshot else None
     score_result = score_cohort(identity, cohort_items, diagnostics_for=())
     write_cohort_reports(score_result, reports_path)
+    scoring_wall_seconds = time.perf_counter() - started if started is not None else None
     counts = (
         {
             "success_count": score_result.population.success_count,
@@ -1236,6 +1241,7 @@ def _finalize_scoring_and_outcome(
         quarantined_count=counts["quarantined_count"],
         aggregate_rtf=aggregate_rtf,
         projected_full_wall_time_sec=projected_full_wall_time_sec,
+        scoring_wall_seconds=scoring_wall_seconds,
     )
 
 

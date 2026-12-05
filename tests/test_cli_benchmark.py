@@ -637,6 +637,7 @@ def test_run_oaf_corpus_builds_request_and_emits_quantized_canonical_summary(
             quarantined_count=0,
             aggregate_rtf=1.23456789,
             projected_full_wall_time_sec=12.34567891,
+            scoring_wall_seconds=0.1234567 if prepared else None,
         )
 
     monkeypatch.setattr(runner_module, "run_oaf_corpus", fake_run)
@@ -678,6 +679,8 @@ def test_run_oaf_corpus_builds_request_and_emits_quantized_canonical_summary(
     assert request.prepared_input_manifest_path == prepared_manifest
 
     summary = json.loads(result.output)
+    if prepared:
+        assert summary.pop("scoring_wall_seconds") == 0.123457
     assert set(summary) == {
         "aggregate_rtf",
         "exit_code",
@@ -947,6 +950,7 @@ def test_run_muscriptor_corpus_builds_frozen_request_and_emits_summary(
             projected_full_wall_time_sec=12.34567891,
             peak_process_rss_bytes=123,
             device_peak_memory_bytes=None,
+            scoring_wall_seconds=0.1234567 if prepared else None,
         )
 
     monkeypatch.setattr(runner_module, "run_muscriptor_corpus", fake_run)
@@ -988,6 +992,8 @@ def test_run_muscriptor_corpus_builds_frozen_request_and_emits_summary(
     assert request.prepared_input_manifest_path == prepared_manifest
 
     summary = json.loads(result.output)
+    if prepared:
+        assert summary.pop("scoring_wall_seconds") == 0.123457
     assert set(summary) == {
         "aggregate_rtf",
         "device_peak_memory_bytes",

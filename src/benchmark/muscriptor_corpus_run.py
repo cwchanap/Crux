@@ -169,6 +169,7 @@ class MuscriptorCorpusRunOutcome:
     peak_process_rss_bytes: int | None = None
     device_peak_memory_bytes: int | None = None
     fatal_reason: str | None = None
+    scoring_wall_seconds: float | None = None
 
     def __post_init__(self) -> None:
         if self.overall_status not in {"complete", "partial", "failed"}:
@@ -185,7 +186,7 @@ class MuscriptorCorpusRunOutcome:
             value = getattr(self, field)
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                 raise ValueError(f"{field} must be a nonnegative integer")
-        for field in ("aggregate_rtf", "projected_full_wall_time_sec"):
+        for field in ("aggregate_rtf", "projected_full_wall_time_sec", "scoring_wall_seconds"):
             value = getattr(self, field)
             if value is not None and (
                 isinstance(value, bool) or not isinstance(value, (float, int))
@@ -193,6 +194,8 @@ class MuscriptorCorpusRunOutcome:
                 raise TypeError(f"{field} must be a float or None")
             if value is not None and not math.isfinite(float(value)):
                 raise ValueError(f"{field} must be finite")
+        if self.scoring_wall_seconds is not None and self.scoring_wall_seconds < 0:
+            raise ValueError("scoring_wall_seconds must be nonnegative")
         for field in ("peak_process_rss_bytes", "device_peak_memory_bytes"):
             value = getattr(self, field)
             if value is not None and (
@@ -1347,6 +1350,7 @@ def _finalize_scoring_and_outcome(
     mappings: Mapping[int, ReferenceMappingResult | None] | None = None,
     output_dir: Path | None = None,
     fatal_reason: str | None = None,
+    scoring_clock: Callable[[], float] | None = None,
 ) -> MuscriptorCorpusRunOutcome:
     """Assemble HPA-325 items, score them, and publish canonical reports."""
     reports_path.mkdir(parents=True, exist_ok=True)
@@ -1359,8 +1363,12 @@ def _finalize_scoring_and_outcome(
         mappings=mappings or {},
         output_dir=resolved_output_dir,
     )
+    started = scoring_clock() if scoring_clock is not None else None
     score_result = score_cohort(identity, cohort_items, diagnostics_for=())
     write_cohort_reports(score_result, reports_path)
+    scoring_wall_seconds = (
+        scoring_clock() - started if scoring_clock is not None and started is not None else None
+    )
     population = score_result.population
     counts = {
         "success_count": population.success_count,
@@ -1388,6 +1396,7 @@ def _finalize_scoring_and_outcome(
         peak_process_rss_bytes=peak_process_rss_bytes,
         device_peak_memory_bytes=device_peak_memory_bytes,
         fatal_reason=fatal_reason,
+        scoring_wall_seconds=scoring_wall_seconds,
     )
 
 
@@ -2155,6 +2164,7 @@ def run_muscriptor_corpus(
     try:
         outcome = _finalize_scoring_and_outcome(
             final_snapshot,
+            scoring_clock=perf_counter if prepared is not None else None,
             run_id=run_id,
             run_path=run_path,
             reports_path=reports_path,

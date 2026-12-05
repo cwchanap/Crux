@@ -274,6 +274,7 @@ def test_tf215_corpus_infers_then_resumes_both_rows_with_no_worker_start(
     monkeypatch.setattr(run_module, "create_tf215_backend", create)
     first = run_oaf_corpus(replace(request, resume=True))
     assert first.exit_code == 0
+    assert first.scoring_wall_seconds is None
     assert calls == ["10/audio.wav", "20/audio.wav"]
     assert first.run_path is not None
     assert first.reports_path is not None
@@ -1646,6 +1647,7 @@ def test_prepared_tf215_scope_reports_and_cache_identity(tmp_path, monkeypatch):
     write_manifest((10, 20), failed=(20,))
     outcome = run()
     assert (outcome.exit_code, outcome.overall_status) == (1, "partial")
+    assert outcome.scoring_wall_seconds is not None and outcome.scoring_wall_seconds >= 0
     snapshot = runner.parse_oaf_corpus_run(outcome.run_path.read_bytes())
     assert snapshot.get("completed_at") is None
     assert (

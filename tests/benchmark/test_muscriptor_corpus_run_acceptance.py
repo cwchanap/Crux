@@ -3,6 +3,7 @@ from __future__ import annotations
 import wave
 from dataclasses import replace
 from datetime import datetime, timezone
+from itertools import count
 from pathlib import Path
 
 import pytest
@@ -57,6 +58,7 @@ def test_persisted_muscriptor_run_acceptance_reconstructs_hpa325_reports(
     )
 
     assert outcome.exit_code == 0
+    assert outcome.scoring_wall_seconds is None
     assert outcome.run_id is not None
     assert outcome.run_path is not None
     assert outcome.reports_path is not None
@@ -174,7 +176,9 @@ def test_prepared_run_scope_reports_recovery_and_prediction_identity(
 
     def run(expected_code, **options):
         outcome = run_muscriptor_corpus(
-            replace(request, **options), backend_factory=lambda **_: Backend(descriptor)
+            replace(request, **options),
+            backend_factory=lambda **_: Backend(descriptor),
+            perf_counter=count(0.0, 0.5).__next__,
         )
         assert outcome.exit_code == expected_code
         return outcome
@@ -184,6 +188,7 @@ def test_prepared_run_scope_reports_recovery_and_prediction_identity(
     run(2, exclude_simfile_ids=(30,))
     assert not calls
     partial = run(1)
+    assert partial.scoring_wall_seconds == 0.5
     snapshot = parse_muscriptor_corpus_run(partial.run_path.read_bytes())
     assert "runtime_environment" not in snapshot and "environment_sha256" not in snapshot
     assert snapshot["overall_status"] == "partial" and "completed_at" not in snapshot
