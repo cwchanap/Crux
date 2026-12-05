@@ -173,6 +173,8 @@ Each run inferred all three songs successfully. The worktree retains the logs an
 
 On the operator-authorized T4 at revision `4644f3eb899d05fab0798ce0927cd9852590075a`, the notebook interrupted MuScriptor's HTDemucs-input run after simfile 85 completed. A Drive sync and clean restore preserved that prediction. On resume, the runner reused the prediction for simfile 85, inferred the two remaining songs, and reconciled all three successes in `muscriptor-6f8e5bbfac5f962d`. An independent readback matched the restored prediction and receipt in Drive and VM-local storage. The retained `interrupt-restore.json` has SHA-256 `61b6f2bd39fbd90c2b0dc552dff5afc5ba2d7836413eab916fe3418b2e225a37`.
 
+The operator-authorized CPU runtime restored the same scope and prepared inputs from Drive. All three OaF views completed with three successes per view. The CPU acceptance step reconciled the six retained cohort snapshots and reports, checked the retained MuScriptor recovery, and synced the result to Drive. Both phase markers were read back along with the accepted ranks and the unchanged cache index for all 30 source recordings. The retained `drive-integration-accepted.json` has SHA-256 `23f1e2f6459f917676f36a444ceee564b418ac99f00f2e9b6887f83f393ea838`.
+
 ## Measured Task 0 feasibility evidence
 
 The retained manifest checksums and the 180 timing event paths were verified through the Drive connector. The original scope was recovered from the PR #39 chat and verified byte-for-byte. The Cloud environment reports unrestricted outbound access.
