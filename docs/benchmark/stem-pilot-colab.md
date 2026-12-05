@@ -169,7 +169,9 @@ Managed Colab executed both models with all three prepared input views at implem
 | Spleeter drums | `oaf-9a3f7b0688bd2534` | `muscriptor-c006aa1ab3c1f9bc` |
 | HTDemucs drums | `oaf-2132db1a582ba842` | `muscriptor-d7b30e0e7a45c4d4` |
 
-Each run inferred all three songs successfully. The worktree retains the logs and archives under `artifacts/benchmark/hpa-319/september/colab-integration/`. The OaF archive has SHA-256 `df58d876791a7be3d075053b51878a93f428f53e60c47c49a92feab2fb62fe41`. The MuScriptor archive has SHA-256 `dd76086c712e00e03b793e2266b97c28b1d6bcdf84b6ad58dc00a2e80161171e`. The live Drive recovery drill and the final 30-song pilot require a fresh operator-authorized Drive mount.
+Each run inferred all three songs successfully. The worktree retains the logs and archives under `artifacts/benchmark/hpa-319/september/colab-integration/`. The OaF archive has SHA-256 `df58d876791a7be3d075053b51878a93f428f53e60c47c49a92feab2fb62fe41`. The MuScriptor archive has SHA-256 `dd76086c712e00e03b793e2266b97c28b1d6bcdf84b6ad58dc00a2e80161171e`.
+
+On the operator-authorized T4 at revision `4644f3eb899d05fab0798ce0927cd9852590075a`, the notebook interrupted MuScriptor's HTDemucs-input run after simfile 85 completed. A Drive sync and clean restore preserved that prediction. On resume, the runner reused the prediction for simfile 85, inferred the two remaining songs, and reconciled all three successes in `muscriptor-6f8e5bbfac5f962d`. An independent readback matched the restored prediction and receipt in Drive and VM-local storage. The retained `interrupt-restore.json` has SHA-256 `61b6f2bd39fbd90c2b0dc552dff5afc5ba2d7836413eab916fe3418b2e225a37`.
 
 ## Measured Task 0 feasibility evidence
 
