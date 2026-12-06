@@ -353,14 +353,15 @@ def test_prepared_run_scope_reports_recovery_and_prediction_identity(
     assert migrated["items"][0]["prediction_path"] == cached["prediction_path"]
     assert calls == ["10/audio.wav", "20/audio.wav"]
 
-    legacy_run.write_bytes(b"{")
+    malformed_legacy = canonical_json_bytes({**old_snapshot, "include_simfile_ids": [-1, 20]})
+    legacy_run.write_bytes(malformed_legacy)
     environment["python_version"] = "3.12.9"
     replacement_environment = run(1, output_dir=legacy_root)
     assert replacement_environment.run_path != legacy_run
     new_checkpoint = parse_muscriptor_corpus_run(replacement_environment.run_path.read_bytes())
     assert new_checkpoint["environment_sha256"] == sha256_hex(canonical_json_bytes(environment))
     assert new_checkpoint["items"][0]["execution_disposition"] == "inferred"
-    assert legacy_run.read_bytes() == b"{"
+    assert legacy_run.read_bytes() == malformed_legacy
     assert calls.pop() == "10/audio.wav"
     environment["python_version"] = "3.12.8"
     reference = prior_reference

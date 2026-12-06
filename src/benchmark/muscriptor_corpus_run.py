@@ -1638,7 +1638,7 @@ def run_muscriptor_corpus(
                 prior = parse_muscriptor_corpus_run(
                     read_regular_file_no_follow(legacy_path), expected_run_id=legacy_id
                 )
-            except (OSError, StrictJsonError):
+            except (OSError, TypeError, ValueError):
                 # The environment-specific run has its own checkpoint identity.
                 pass
             else:
