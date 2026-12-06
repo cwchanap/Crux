@@ -1650,8 +1650,24 @@ def test_prepared_tf215_scope_reports_and_cache_identity(tmp_path, monkeypatch):
         return run_oaf_corpus(selected, backend_factory=lambda **_: Backend())
 
     write_manifest((10, 20), failed=(20,))
+
+    def fail_staging(path, content):
+        assert path.name == "full-mix.wav" and content == canonical
+        raise OSError("artifact publication failed")
+
+    with monkeypatch.context() as copy_failure:
+        copy_failure.setattr(inputs, "atomic_replace_bytes", fail_staging)
+        blocked = run()
+    assert (blocked.exit_code, blocked.overall_status) == (2, "failed")
+    assert blocked.failure_code == "prepared_input_staging_failed"
+    checkpoint = runner.parse_oaf_corpus_run(blocked.run_path.read_bytes())
+    assert "execution_disposition" not in checkpoint["items"][0]
+    assert blocked.reports_path is None
+    assert not calls
+
     outcome = run()
     assert (outcome.exit_code, outcome.overall_status) == (1, "partial")
+    assert outcome.run_id == blocked.run_id
     assert outcome.scoring_wall_seconds is not None and outcome.scoring_wall_seconds >= 0
     snapshot = runner.parse_oaf_corpus_run(outcome.run_path.read_bytes())
     assert snapshot.get("completed_at") is None

@@ -206,7 +206,23 @@ def test_prepared_run_scope_reports_recovery_and_prediction_identity(
     run(2, exclude_simfile_ids=(30,))
     assert not calls
     partial_manifest = request.prepared_input_manifest_path.read_bytes()
+
+    def fail_staging(path, content):
+        assert path.name == "drums.wav" and content == wav_bytes
+        raise OSError("artifact publication failed")
+
+    with monkeypatch.context() as copy_failure:
+        copy_failure.setattr(prepared, "atomic_replace_bytes", fail_staging)
+        blocked = run(2)
+    assert blocked.overall_status == "failed"
+    assert blocked.fatal_reason.startswith("prepared_input_staging_failed:")
+    checkpoint = parse_muscriptor_corpus_run(blocked.run_path.read_bytes())
+    assert "execution_disposition" not in checkpoint["items"][0]
+    assert blocked.reports_path is None
+    assert not calls
+
     partial = run(1)
+    assert partial.run_id == blocked.run_id
     assert partial.scoring_wall_seconds == 0.5
     assert partial.projected_full_wall_time_sec is None
     snapshot = parse_muscriptor_corpus_run(partial.run_path.read_bytes())
