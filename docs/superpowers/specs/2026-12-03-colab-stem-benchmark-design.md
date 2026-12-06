@@ -58,7 +58,7 @@ Membership, reference/timing digests, and the complete prepared-manifest SHA bel
 
 Reuse still validates actual canonical bytes. A changed separator lock gets a new prediction namespace; altered bytes under the same identity fail explicitly rather than overwriting an incompatible artifact. Reference or membership changes require new scoring/run evidence but do not themselves require new inference.
 
-Keep one shared output/cache root per model across the three-ID integration check and final run, using `--resume`. Compatible predictions can then be reused. Cross-run reuse may lack the original row's timing fields, so retain cold execution measurements separately and never report cache-hit time as inference speed.
+Use `--resume` with one output/cache root per model within each stage. Integration and final can share cache entries when the canonical bytes and runner identities match. When new derived inputs differ under a retained key, keep the earlier artifacts and use a separate final root. Record the differing hashes and retain only verified compatible cache entries for reuse. Cross-run reuse may lack the original row's timing fields, so retain cold execution measurements separately and never report cache-hit time as inference speed.
 
 ### Colab stages and persistence
 
