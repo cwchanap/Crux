@@ -433,9 +433,11 @@ def test_task6_infers_only_the_two_derived_views_after_resolving_membership(
             }
 
 
-def test_task6_postflight_root_drift_restores_pending_views_without_reports(
+@pytest.mark.parametrize("drift", ["postflight", "per_launch"])
+def test_task6_root_drift_restores_pending_views_without_reports(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    drift: str,
 ) -> None:
     fixture = build_reviewed_subset_oaf_fixture(tmp_path, eligible_count=20)
     subset = _subset_path(tmp_path, fixture)
@@ -448,6 +450,8 @@ def test_task6_postflight_root_drift_restores_pending_views_without_reports(
     original_spleeter = pilot.run_spleeter_drums
 
     def dirty_spleeter(*args: object, **kwargs: object) -> object:
+        if drift == "per_launch":
+            raise SeparatorExecutionError("separator_model_root_invalid")
         runtime = kwargs["runtime"]
         result = original_spleeter(*args, **kwargs)
         runtime.model_root.mkdir(parents=True, exist_ok=True)  # type: ignore[attr-defined]
@@ -1426,6 +1430,7 @@ def test_exact_subset_is_sorted_identity_bound_and_full_mix_uses_public_wrapper(
         "htdemucs_input_view_id": snapshot["htdemucs_input_view_id"],
         "scoring_version": snapshot["scoring_version"],
         "crux_commit": request.crux_commit,
+        "derived_prediction_identity": "separator-lock-bound-v1",
     }
     expected_run_id = (
         "oaf-separation-" + hashlib.sha256(canonical_json_bytes(identity)).hexdigest()[:16]

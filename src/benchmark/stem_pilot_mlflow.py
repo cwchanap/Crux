@@ -30,8 +30,13 @@ from src.benchmark.mlflow_export import (
     MlflowProjectionError,
     finalize_projection,
 )
-from src.benchmark.muscriptor_comparison import expansion_screen_outcome
-from src.benchmark.published_comparison import COMPARISON_SCHEMA
+from src.benchmark.muscriptor_comparison import (
+    PILOT_COMPARISON_SCHEMA,
+    PILOT_TOLERANCES_MS,
+    expansion_screen_outcome,
+)
+from src.benchmark.published_comparison import SONG_EVENT_COUNT_FIELDS, csv_decimal, metric_delta
+from src.benchmark.reports import _csv_int, song_f1_from_counts
 from src.benchmark.stem_pilot_inputs import (
     RANKED_SIMFILE_IDS,
     REFERENCE_MANIFEST_SHA256,
@@ -59,6 +64,12 @@ PAIR_FILES = ("summary.json", "summary.md", "paired_per_song.csv", "paired_per_c
 PREPARATION_FILES = ("prepared-input-manifest.json", "preparation-metrics.json")
 PIPELINE_METRICS = "pipeline-metrics.json"
 SUMMARY_NAME = "stem-pilot-summary.json"
+_PRIMARY_VIEW = ("raw", 50)
+_SUPPORTING_VIEWS = {
+    "supporting_raw": {("raw", 30), ("raw", 100)},
+    "aligned_diagnostics": {("aligned", t) for t in PILOT_TOLERANCES_MS},
+}
+_SCORE_VIEWS = {_PRIMARY_VIEW}.union(*_SUPPORTING_VIEWS.values())
 
 
 @contextmanager
@@ -192,6 +203,10 @@ def _model_evidence(label, model, manifests):
         and sum(counts) == population["total_count"] == len(RANKED_SIMFILE_IDS),
         f"unreconciled terminal population for {label}",
     )
+    _require(
+        model["overall_status"] != "complete" or population["failed_count"] == 0,
+        f"complete cohort {label} contains failed items",
+    )
 
 
 def _metrics(metrics, prefix, values):
@@ -204,8 +219,54 @@ def _metrics(metrics, prefix, values):
             metrics[key] = value
 
 
-def _validate_pair_csvs(stage, pair, left, right, pairing, decision):
+def _validate_exclusion_ids(pairing, left, right, ids):
+    categories = {
+        f"{left}_only_success",
+        f"{right}_only_success",
+        "source_audio_mismatch",
+        "both_failed",
+        "other_neither_success",
+    }
+    excluded = pairing["exclusion_ids"]
+    _require(
+        isinstance(excluded, dict) and set(excluded) == categories, "wrong exclusion categories"
+    )
+    accounted = set(ids)
+    for category, members in excluded.items():
+        count = pairing["exclusions"][category]
+        _require(
+            isinstance(members, list)
+            and type(count) is int
+            and len(set(members)) == len(members) == count
+            and accounted.isdisjoint(members),
+            f"invalid exclusion IDs for {category}",
+        )
+        accounted.update(members)
+    _require(accounted == {str(i) for i in RANKED_SIMFILE_IDS}, "incomplete exclusion partition")
+
+
+def _validate_score_grid(summary, ids):
+    primary = summary["primary"]
+    _require((primary["mode"], primary["tolerance_ms"]) == _PRIMARY_VIEW, "invalid primary view")
+    grid = {_PRIMARY_VIEW: primary}
+    for section, expected in _SUPPORTING_VIEWS.items():
+        rows = summary[section]
+        section_grid = {(row["mode"], row["tolerance_ms"]): row for row in rows}
+        _require(
+            set(section_grid) == expected and len(rows) == len(expected), f"wrong {section} grid"
+        )
+        grid.update(section_grid)
+    _require(
+        all(row["pairable_song_count"] == len(ids) for row in grid.values()),
+        "invalid score population",
+    )
+    return grid
+
+
+def _validate_pair_csvs(stage, pair, left, right, pairing, grid, decision):
     ids = set(pairing["paired_ids"])
+    labels = (left, right)
+    song_rows = []
     for kind in ("song", "class"):
         path = stage / f"{pair}__paired_per_{kind}.csv"
         with path.open(encoding="utf-8", newline="") as handle:
@@ -218,31 +279,70 @@ def _validate_pair_csvs(stage, pair, left, right, pairing, decision):
                 f"{right}_f1",
                 "delta_f1",
             }
+            if kind == "song":
+                columns.update(
+                    f"{label}_{field}" for label in labels for field in SONG_EVENT_COUNT_FIELDS
+                )
             _require(columns <= set(reader.fieldnames or ()), f"wrong pair labels in {path.name}")
             rows = list(reader)
         _require(len(rows) == pairing[f"paired_{kind}_row_count"], f"wrong {kind} row count")
         _require(all(row["simfile_id"] in ids for row in rows), f"invalid {kind} pair population")
         if kind == "song":
-            primary = [r for r in rows if (r["mode"], r["tolerance_ms"]) == ("raw", "50")]
-            _require(
-                {r["simfile_id"] for r in primary} == ids and len(primary) == len(ids),
-                "missing primary song evidence",
+            song_rows = rows
+    counts = {view: {} for view in _SCORE_VIEWS}
+    deltas = {}
+    for row in song_rows:
+        view = (row["mode"], _csv_int(row["tolerance_ms"], "tolerance_ms"))
+        simfile_id = row["simfile_id"]
+        _require(
+            view in counts and simfile_id not in counts[view], "invalid or duplicate song score key"
+        )
+        by_label = {
+            label: {
+                field: _csv_int(row[f"{label}_{field}"], field) for field in SONG_EVENT_COUNT_FIELDS
+            }
+            for label in labels
+        }
+        f1 = [song_f1_from_counts(**by_label[label]) for label in labels]
+        delta = metric_delta(*f1)
+        _require(
+            all(
+                row[f"{label}_f1"] == csv_decimal(value)
+                for label, value in zip(labels, f1, strict=True)
             )
-            deltas = {r["simfile_id"]: Decimal(r["delta_f1"]) for r in primary if r["delta_f1"]}
-            _require(all(d.is_finite() for d in deltas.values()), "invalid primary song delta")
+            and row["delta_f1"] == csv_decimal(delta),
+            "paired song F1 or delta disagrees with event counts",
+        )
+        counts[view][simfile_id] = by_label
+        if view == _PRIMARY_VIEW and delta is not None:
+            deltas[simfile_id] = delta
+    for view, song_counts in counts.items():
+        _require(set(song_counts) == ids, f"incomplete paired song grid for {view}")
+        _validate_pooled_counts(grid[view], labels, song_counts.values())
+    _require(
+        set(deltas) == set(decision["defined_ids"])
+        and ids - set(deltas) == set(decision["undefined_ids"])
+        and sum(d > 0 for d in deltas.values()) == decision["wins"]
+        and sum(d == 0 for d in deltas.values()) == decision["ties"]
+        and sum(d < 0 for d in deltas.values()) == decision["losses"],
+        "decision does not match paired song deltas",
+    )
+    return [counts[_PRIMARY_VIEW][simfile_id] for simfile_id in deltas]
+
+
+def _validate_pooled_counts(row, labels, song_counts):
+    for label in labels:
+        for field in SONG_EVENT_COUNT_FIELDS:
+            value = row[label][field]
             _require(
-                set(deltas) == set(decision["defined_ids"])
-                and ids - set(deltas) == set(decision["undefined_ids"])
-                and sum(d > 0 for d in deltas.values()) == decision["wins"]
-                and sum(d == 0 for d in deltas.values()) == decision["ties"]
-                and sum(d < 0 for d in deltas.values()) == decision["losses"],
-                "decision does not match paired song deltas",
+                type(value) is int and value == sum(song[label][field] for song in song_counts),
+                "pooled event counts disagree with paired song evidence",
             )
 
 
-def _validate_expansion_decision(summary, left, right):
+def _validate_expansion_decision(summary, left, right, defined_song_counts, same_model):
     decision = summary["decision"]
-    count = len(decision["defined_ids"])
+    count = len(defined_song_counts)
     row = decision["defined_primary"]
     left_counts = right_counts = None
     if count:
@@ -253,19 +353,17 @@ def _validate_expansion_decision(summary, left, right):
             "invalid defined primary population",
         )
         primary = summary["primary"]
-        for side in (left, right):
-            for key in ("tp", "fp", "fn"):
-                value, total = row[side][key], primary[side][key]
-                _require(
-                    type(value) is int and type(total) is int and 0 <= value <= total,
-                    "invalid defined primary event counts",
-                )
+        _validate_pooled_counts(row, (left, right), defined_song_counts)
         if count == primary["pairable_song_count"]:
             _require(row == primary, "defined primary differs from the full success intersection")
         left_counts, right_counts = row[left], row[right]
     else:
         _require(row is None, "empty decision set has pooled primary evidence")
-    expected = expansion_screen_outcome(count, decision["wins"], left_counts, right_counts)
+    expected = (
+        expansion_screen_outcome(count, decision["wins"], left_counts, right_counts)
+        if same_model
+        else None
+    )
     _require(
         decision["outcome"] == expected,
         "expansion decision does not match the defined event counts",
@@ -311,7 +409,7 @@ def _build_summary(stage):
         identity = summary["identity"]
         same_model = left.split("_", 1)[0] == right.split("_", 1)[0]
         _require(
-            summary["schema"] == COMPARISON_SCHEMA
+            summary["schema"] == PILOT_COMPARISON_SCHEMA
             and identity["scope_sha256"] == SCOPE_SHA256
             and identity["reference_manifest_sha256"] == REFERENCE_MANIFEST_SHA256
             and identity["reference_timing_manifest_sha256"] == TIMING_MANIFEST_SHA256
@@ -335,19 +433,15 @@ def _build_summary(stage):
             and len(ids) <= min(cohorts[s]["population"]["success_count"] for s in (left, right)),
             f"invalid or empty paired evidence for {pair}",
         )
+        _validate_exclusion_ids(pairing, left, right, ids)
         for label in (left, right):
             _, view = label.split("_", 1)
             failed = {
                 str(row.simfile_id) for row in manifests[view].rows if row.failure_code is not None
             }
             _require(not failed.intersection(ids), "paired ID failed preparation")
-        _validate_pair_csvs(stage, pair, left, right, pairing, summary["decision"])
+        grid = _validate_score_grid(summary, ids)
         primary = summary["primary"]
-        _require(
-            (primary["mode"], primary["tolerance_ms"], primary["pairable_song_count"])
-            == ("raw", 50, len(ids)),
-            "invalid primary population",
-        )
         decision = summary["decision"]
         defined, undefined = decision["defined_ids"], decision["undefined_ids"]
         _require(
@@ -360,11 +454,10 @@ def _build_summary(stage):
             and sum(decision[k] for k in ("wins", "ties", "losses")) == len(defined),
             "invalid decision population",
         )
+        defined_counts = _validate_pair_csvs(stage, pair, left, right, pairing, grid, decision)
+        _validate_expansion_decision(summary, left, right, defined_counts, same_model)
         if same_model:
-            _validate_expansion_decision(summary, left, right)
             decisions[pair] = decision["outcome"]
-        else:
-            _require(decision["outcome"] is None, "same-input comparison has an expansion decision")
         _metrics(metrics, f"{pair}.pairing", pairing)
         _metrics(metrics, f"{pair}.primary", primary)
         _metrics(metrics, f"{pair}.decision", decision)
@@ -398,7 +491,7 @@ def _build_summary(stage):
             metrics[f"{label}.observed_separator_plus_model_seconds"] = seconds + separation
     timing_sha = _pipeline_metrics(stage, cohorts, metrics)
     identity = {
-        "comparison_version": COMPARISON_SCHEMA,
+        "comparison_version": PILOT_COMPARISON_SCHEMA,
         "scope_sha256": SCOPE_SHA256,
         "cohorts": ordered,
         "preparation_metrics_sha256": evidence,

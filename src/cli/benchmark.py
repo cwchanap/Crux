@@ -1704,8 +1704,12 @@ def score_muscriptor_reviewed_subset_command(
     required=True,
     help="Persisted run.json for the right model or view.",
 )
-@click.option("--left-label", default="oaf", show_default=True)
-@click.option("--right-label", default="muscriptor", show_default=True)
+@click.option(
+    "--left-label", help="Required in same-model mode. Defaults to oaf in same-input mode."
+)
+@click.option(
+    "--right-label", help="Required in same-model mode. Defaults to muscriptor in same-input mode."
+)
 @click.option(
     "--mode",
     type=click.Choice(("same-input", "same-model")),
@@ -1748,8 +1752,8 @@ def score_muscriptor_reviewed_subset_command(
 def compare_oaf_muscriptor_command(
     left_run_path: Path,
     right_run_path: Path,
-    left_label: str,
-    right_label: str,
+    left_label: str | None,
+    right_label: str | None,
     mode: str,
     reference_manifest_path: Path,
     timing_manifest_path: Path,

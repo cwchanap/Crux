@@ -84,6 +84,10 @@ class CacheValidation:
     entry: CacheIndexEntry | None
 
 
+class CacheBodyReadError(ValueError):
+    """A verified cache body could not be read because of a filesystem error."""
+
+
 @dataclass(frozen=True)
 class ResolvedSourceAudio:
     """One locally verified source-audio body and its header duration."""
@@ -292,6 +296,8 @@ def resolve_verified_cache_body(
         expected_sha256=expected_sha256,
     )
     validation = validate_cached_body(cache_dir, entry)
+    if validation.state == "unreadable":
+        raise CacheBodyReadError("verified cache body unavailable")
     if validation.state != "verified":
         raise ValueError("verified cache body unavailable")
     return cache_dir / entry.cache_path
@@ -313,6 +319,8 @@ def read_verified_cache_body(
         expected_sha256=expected_sha256,
     )
     validation, content = _validate_cached_body(cache_dir, entry, read_content=True)
+    if validation.state == "unreadable":
+        raise CacheBodyReadError("verified cache body unavailable")
     if validation.state != "verified" or content is None:
         raise ValueError("verified cache body unavailable")
     return content
@@ -466,6 +474,8 @@ def resolve_source_audio(
         if not cache_entry_matches_remote(entry, remote, endpoint=endpoint, bucket=bucket):
             raise ValueError("verified source audio unavailable")
         validation = validate_cached_body(cache_dir, entry)
+        if validation.state == "unreadable":
+            raise CacheBodyReadError("verified source audio unreadable")
         if validation.state != "verified" or entry is None:
             raise ValueError("verified source audio unavailable")
         verified_remote = replace(

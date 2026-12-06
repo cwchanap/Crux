@@ -209,6 +209,7 @@ def _reports(
     prediction_map: str,
     *,
     precision: str,
+    song_f1: str = "0.4",
     view: str = FULL_MIX_INPUT_VIEW_ID,
     backend_id: str | None = None,
     reference_sha: str = "a" * 64,
@@ -265,7 +266,7 @@ def _reports(
                     "fn": "1",
                     "precision": precision,
                     "recall": "0.4",
-                    "f1": "0.4",
+                    "f1": song_f1,
                     "prediction_to_reference_ratio": "1",
                     "median_abs_error_ms": "",
                     "p95_abs_error_ms": "",
@@ -1011,12 +1012,13 @@ def test_terminal_pilot_pools_exact_populations_and_regenerates(pilot_request):
 def test_pilot_rejects_invalid_evidence(pilot_request, mutate, expected):
     path = pilot_request.right_run_path
     snapshot = strict_json_loads(path.read_bytes())
+    paired_item = next(r for r in snapshot["items"] if r["simfile_id"] == RANKED_SIMFILE_IDS[5])
     if mutate == "duration":
-        snapshot["items"][0]["source_duration_sec"] = 0
+        paired_item["source_duration_sec"] = 0
     elif mutate == "unequal_duration":
-        snapshot["items"][0]["source_duration_sec"] += 1
+        paired_item["source_duration_sec"] += 1
     elif mutate == "missing_duration":
-        snapshot["items"][0].pop("source_duration_sec")
+        paired_item.pop("source_duration_sec")
     elif mutate == "failed":
         snapshot["overall_status"] = "failed"
     elif mutate == "pending":
@@ -1135,6 +1137,7 @@ def test_same_input_tf215_and_muscriptor_require_identical_bytes(pilot_request):
         lock_sha,
         config["prediction_map_version"],
         precision="0.5",
+        song_f1="0.5",
         backend_id=MUSCRIPTOR_BACKEND_ID,
         reference_sha=REFERENCE_MANIFEST_SHA256,
         descriptor_sha=descriptor.sha256,
@@ -1153,10 +1156,46 @@ def test_same_input_tf215_and_muscriptor_require_identical_bytes(pilot_request):
     assert summary["models"]["muscriptor"]["environment_sha256"] == source["environment_sha256"]
     assert summary["models"]["control"]["backend_id"] == OAF_TF215_BACKEND_ID
     assert summary["primary"]["pairable_song_count"] == 27
+    incomplete = {k: v for k, v in config.items() if k != "beam_size"}
+    path.write_bytes(
+        render_muscriptor_corpus_run(
+            {
+                **source,
+                "inference_config": incomplete,
+                "inference_config_sha256": sha256_hex(canonical_json_bytes(incomplete)),
+            }
+        )
+    )
+    with pytest.raises(
+        ComparisonIntegrityError, match="inference config must contain the exact key set"
+    ):
+        compare_oaf_muscriptor(request)
     source["items"][0]["input_audio_sha256"] = "9" * 64
     path.write_bytes(render_muscriptor_corpus_run(source))
     with pytest.raises(ComparisonIntegrityError, match="input_audio_sha256 mismatch"):
         compare_oaf_muscriptor(request)
+
+
+def test_pilot_rejects_raw_f1_inconsistent_with_event_counts(pilot_request):
+    path = pilot_request.right_run_path.parent / "reports" / "per_song.csv"
+    with path.open(newline="", encoding="utf-8") as handle:
+        rows = list(csv.DictReader(handle))
+    row = next(
+        row
+        for row in rows
+        if row["simfile_id"] == str(RANKED_SIMFILE_IDS[7])
+        and row["mode"] == "raw"
+        and row["tolerance_ms"] == "50"
+    )
+    row["f1"] = "0.6"
+    _write_csv(path, _SONG_FIELDS, rows)
+    with pytest.raises(ComparisonIntegrityError, match="song F1 disagrees with event counts"):
+        compare_oaf_muscriptor(pilot_request)
+
+
+def test_same_model_requires_both_labels(pilot_request):
+    with pytest.raises(ValueError, match="require --left-label and --right-label"):
+        replace(pilot_request, right_label=None)
 
 
 def test_scoped_same_model_muscriptor_requires_measured_environment(pilot_request):

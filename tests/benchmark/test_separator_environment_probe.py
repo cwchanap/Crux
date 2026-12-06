@@ -501,7 +501,19 @@ def test_probe_hashes_resolved_interpreter_target(tmp_path: Path) -> None:
     linked_interpreter = tmp_path / "linked-python"
     linked_interpreter.symlink_to(interpreter)
 
-    result = _run_probe(linked_interpreter)
+    # Start the venv before presenting the symlink to the probe. A copied Python
+    # executable can lose its stdlib location when launched through an alias.
+    result = subprocess.run(
+        [
+            str(interpreter),
+            "-c",
+            "import runpy, sys; sys.executable = sys.argv[1]; runpy.run_path(sys.argv[2], run_name='__main__')",
+            str(linked_interpreter),
+            str(PROBE_PATH),
+        ],
+        check=False,
+        capture_output=True,
+    )
 
     assert result.returncode == 0, result.stderr.decode()
     payload = strict_json_loads(result.stdout[:-1], require_canonical=True)

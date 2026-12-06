@@ -669,7 +669,7 @@ def _distribution_search_paths(interpreter: Path, roots: dict[str, Path]) -> lis
     return [os.fspath(path) for tag, path in roots.items() if tag in ("purelib", "platlib")]
 
 
-def build_environment_manifest() -> dict[str, object]:
+def build_environment_manifest(*, include_library_roots: bool = False) -> dict[str, object]:
     _require_no_follow_support()
     interpreter = Path(sys.executable).resolve(strict=True)
     interpreter_sha256 = _hash_absolute_file(interpreter)
@@ -744,7 +744,7 @@ def build_environment_manifest() -> dict[str, object]:
             if observed != expected:
                 raise _ProbeError("installation tree membership changed")
 
-        return {
+        manifest = {
             "schema": _SCHEMA,
             "separator_id": separator_id,
             "package_name": package_name,
@@ -756,6 +756,14 @@ def build_environment_manifest() -> dict[str, object]:
             "interpreter_sha256": interpreter_sha256,
             "distributions": [item[1] for item in inventory],
         }
+        if include_library_roots:
+            return {
+                "manifest": manifest,
+                "library_roots": {
+                    tag: os.fspath(roots[tag]) for tag in ("purelib", "platlib") if tag in roots
+                },
+            }
+        return manifest
     finally:
         for descriptor in root_descriptors.values():
             try:
@@ -766,7 +774,9 @@ def build_environment_manifest() -> dict[str, object]:
 
 def main() -> int:
     try:
-        payload = build_environment_manifest()
+        payload = build_environment_manifest(
+            include_library_roots="--with-library-roots" in sys.argv[1:]
+        )
         sys.stdout.buffer.write(canonical_json_bytes(payload, trailing_newline=True))
         return 0
     except _ProbeError as error:

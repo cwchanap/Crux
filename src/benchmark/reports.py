@@ -279,6 +279,11 @@ def _report_decimal(value: float | None) -> Decimal | None:
     return None if value is None else quantize_six(value)
 
 
+def song_f1_from_counts(tp: int, fp: int, fn: int) -> Decimal | None:
+    """Compute song F1 at the same precision as the published score CSV."""
+    return _report_decimal(ScoreSummary(tp, fp, fn).f1)
+
+
 def _csv_decimal(value: float | None) -> str:
     """Render one float-derived value with the exact canonical JSON token."""
     decimal = _report_decimal(value)

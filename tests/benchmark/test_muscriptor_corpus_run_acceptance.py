@@ -207,6 +207,7 @@ def test_prepared_run_scope_reports_recovery_and_prediction_identity(
     partial_manifest = request.prepared_input_manifest_path.read_bytes()
     partial = run(1)
     assert partial.scoring_wall_seconds == 0.5
+    assert partial.projected_full_wall_time_sec is None
     snapshot = parse_muscriptor_corpus_run(partial.run_path.read_bytes())
     assert snapshot["environment_sha256"] == sha256_hex(canonical_json_bytes(environment))
     assert snapshot["overall_status"] == "partial" and "completed_at" not in snapshot
@@ -270,13 +271,39 @@ def test_prepared_run_scope_reports_recovery_and_prediction_identity(
         == "resumed"
     )
     legacy_root = tmp_path / "legacy"
-    legacy_run = legacy_root / "runs" / partial.run_id / "run.json"
+    legacy_id = runner.build_run_id(
+        **{
+            key: snapshot[key]
+            for key in (
+                "reference_manifest_sha256",
+                "reference_timing_manifest_sha256",
+                "backend_descriptor_sha256",
+                "model_lock_sha256",
+                "checkpoint_revision",
+                "checkpoint_sha256",
+                "inference_config_sha256",
+                "include_simfile_ids",
+                "exclude_simfile_ids",
+                "reference_manifest_version",
+                "reference_timing_version",
+                "crux_commit",
+                "input_view_id",
+                "prepared_input_manifest_sha256",
+            )
+        }
+    )
+    assert legacy_id != partial.run_id
+    legacy_run = legacy_root / "runs" / legacy_id / "run.json"
     legacy_run.parent.mkdir(parents=True)
     flat = Path(ok["prediction_path"]).relative_to(Path("environments") / env_sha)
     legacy_artifact = legacy_root / flat
     legacy_artifact.parent.mkdir(parents=True)
     legacy_artifact.write_bytes(seeded.read_bytes())
-    old_snapshot = {**snapshot, "items": [{**ok, "prediction_path": flat.as_posix()}, failed]}
+    old_snapshot = {
+        **snapshot,
+        "run_id": legacy_id,
+        "items": [{**ok, "prediction_path": flat.as_posix()}, failed],
+    }
     legacy_run.write_bytes(runner.render_muscriptor_corpus_run(old_snapshot))
     assert (
         runner.seed_prepared_prediction(legacy_run, 10, portable_root, environment_sha256=env_sha)
@@ -294,6 +321,7 @@ def test_prepared_run_scope_reports_recovery_and_prediction_identity(
     reference = replace(reference, manifest_sha256=SHA_A)
     monkeypatch.setattr(prepared, "REFERENCE_MANIFEST_SHA256", SHA_A)
     resumed_legacy = run(1, output_dir=legacy_root)
+    assert resumed_legacy.run_path == legacy_run
     migrated = parse_muscriptor_corpus_run(resumed_legacy.run_path.read_bytes())
     assert migrated["items"][0]["execution_disposition"] == "resumed"
     assert migrated["items"][0]["prediction_path"] == cached["prediction_path"]
@@ -357,7 +385,7 @@ def test_prepared_run_scope_reports_recovery_and_prediction_identity(
     assert "measured producer environment" in unmeasured["items"][0]["failure_detail"]
 
     # All-failed inputs can checkpoint the actual default backend's measured runtime
-    # without loading its model. A changed runtime cannot resume this snapshot.
+    # without loading its model. A changed runtime gets a separate snapshot.
     write_view((10,), failure=10)
     measured = run_muscriptor_corpus(request, backend_factory=factory)
     assert measured.run_path is not None
@@ -367,5 +395,8 @@ def test_prepared_run_scope_reports_recovery_and_prediction_identity(
     assert checkpoint["environment_sha256"] == sha256_hex(canonical_json_bytes(environment))
     environment["torch_version"] = "2.7.0"
     drift = run_muscriptor_corpus(request, backend_factory=factory)
-    assert drift.exit_code == 2 and drift.fatal_reason == "runtime_environment_mismatch"
+    assert drift.exit_code == 1 and drift.run_path != measured.run_path
+    assert parse_muscriptor_corpus_run(drift.run_path.read_bytes())[
+        "environment_sha256"
+    ] == sha256_hex(canonical_json_bytes(environment))
     assert measured.run_path.read_bytes() == original

@@ -10,7 +10,7 @@ from src.benchmark.mlflow_export import (
     MlflowPublicationError,
     build_matching_runs_filter,
 )
-from src.benchmark.published_comparison import COMPARISON_SCHEMA
+from src.benchmark.muscriptor_comparison import PILOT_COMPARISON_SCHEMA, PILOT_TOLERANCES_MS
 from src.benchmark.stem_pilot_inputs import (
     PREPARED_INPUT_SCHEMA,
     RANKED_SIMFILE_IDS,
@@ -128,6 +128,7 @@ def evidence(tmp_path):
             "runtime": {"measured_wall_time_sec": 5},
         }
     ids = sorted((str(i) for i in RANKED_SIMFILE_IDS[:-1]), key=int)
+    defined, undefined_id = ids[:-1], ids[-1]
     for left, right in PAIRS:
         pair = f"{left}_vs_{right}"
         directory = comparisons / pair
@@ -137,12 +138,19 @@ def evidence(tmp_path):
             "mode": "raw",
             "tolerance_ms": 50,
             "pairable_song_count": len(ids),
-            left: {"tp": 50, "fp": 50, "fn": 50},
-            right: {"tp": 52, "fp": 48, "fn": 48},
-            "delta": {"f1": Decimal("0.02")},
+            left: {"tp": len(ids), "fp": len(ids), "fn": len(ids)},
+            right: {"tp": 2 * len(defined), "fp": len(defined), "fn": len(defined)},
+            "delta": {"f1": Decimal("0.166667")},
+        }
+        exclusions = {
+            f"{left}_only_success": [],
+            f"{right}_only_success": [],
+            "source_audio_mismatch": [],
+            "both_failed": [str(RANKED_SIMFILE_IDS[-1])],
+            "other_neither_success": [],
         }
         summary = {
-            "schema": COMPARISON_SCHEMA,
+            "schema": PILOT_COMPARISON_SCHEMA,
             "identity": {
                 "scope_sha256": SCOPE_SHA256,
                 "mode": "same-model" if same_model else "same-input",
@@ -152,7 +160,9 @@ def evidence(tmp_path):
             "models": {left: models[left], right: models[right]},
             "pairing": {
                 "paired_ids": ids,
-                "paired_song_row_count": len(ids),
+                "exclusion_ids": exclusions,
+                "exclusions": {key: len(members) for key, members in exclusions.items()},
+                "paired_song_row_count": 6 * len(ids),
                 "paired_class_row_count": 0,
                 "pairable_success_intersection": len(ids),
             },
@@ -162,21 +172,37 @@ def evidence(tmp_path):
                 {**row, "mode": "aligned", "tolerance_ms": t} for t in (30, 50, 100)
             ],
             "decision": {
-                "defined_ids": ids,
-                "undefined_ids": [],
-                "undefined": 0,
-                "wins": len(ids),
+                "defined_ids": defined,
+                "undefined_ids": [undefined_id],
+                "undefined": 1,
+                "wins": len(defined),
                 "ties": 0,
                 "losses": 0,
                 "outcome": "pass" if same_model else None,
-                "defined_primary": row,
+                "defined_primary": {
+                    **row,
+                    "pairable_song_count": len(defined),
+                    left: {"tp": len(defined), "fp": len(defined), "fn": len(defined)},
+                },
             },
         }
         _write(directory / "summary.json", summary)
         (directory / "summary.md").write_text(f"{pair} summary\n")
         header = f"simfile_id,mode,tolerance_ms,{left}_f1,{right}_f1,delta_f1\n"
+        count_header = ",".join(
+            f"{label}_{key}" for label in (left, right) for key in ("tp", "fp", "fn")
+        )
         (directory / "paired_per_song.csv").write_text(
-            header + "".join(f"{i},raw,50,0.1,0.2,0.1\n" for i in ids)
+            header.rstrip()
+            + f",{count_header}\n"
+            + "".join(
+                f"{i},{mode},{t},0.5,0.666667,0.166667,1,1,1,2,1,1\n"
+                if i != undefined_id
+                else f"{i},{mode},{t},0.5,,,1,1,1,0,0,0\n"
+                for i in ids
+                for t in PILOT_TOLERANCES_MS
+                for mode in ("raw", "aligned")
+            )
         )
         (directory / "paired_per_class.csv").write_text(header)
     return comparisons, prepared
@@ -246,14 +272,28 @@ def test_changed_cost_distinguishes_summaries_and_changed_comparison_conflicts(e
         assert raised.value.code == "run_conflict"
 
 
-@pytest.mark.parametrize("mutation", ["manifest", "pending", "status", "empty", "labels"])
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "manifest",
+        "pending",
+        "status",
+        "complete",
+        "empty",
+        "labels",
+        "exclusions",
+        "aliased_exclusions",
+        "aligned",
+        "supporting",
+    ],
+)
 def test_summary_rejects_incomplete_or_crosswired_evidence(evidence, mutation):
     comparisons, prepared = evidence
     left, right = PAIRS[0]
     with staged_summary_snapshot(comparisons, prepared) as stage:
         path = stage / (
             f"{left}_vs_{right}__summary.json"
-            if mutation in ("status", "empty", "labels")
+            if mutation not in ("manifest", "pending")
             else "spleeter__preparation-metrics.json"
         )
         payload = strict_json_loads(path.read_bytes())
@@ -263,10 +303,22 @@ def test_summary_rejects_incomplete_or_crosswired_evidence(evidence, mutation):
             payload["rows"][0]["disposition"] = "pending"
         elif mutation == "status":
             payload["models"][left]["overall_status"] = "failed"
+        elif mutation == "complete":
+            payload["models"][left]["overall_status"] = "complete"
         elif mutation == "empty":
             payload["pairing"].update(paired_ids=[], pairable_success_intersection=0)
-        else:
+        elif mutation == "labels":
             payload["models"][right]["input_view_id"] = VIEW_IDS["htdemucs"]
+        elif mutation == "exclusions":
+            payload["pairing"].pop("exclusion_ids")
+        elif mutation == "aliased_exclusions":
+            payload["pairing"]["exclusion_ids"]["both_failed"] = payload["pairing"]["paired_ids"][
+                :1
+            ]
+        elif mutation == "aligned":
+            payload["aligned_diagnostics"] = []
+        else:
+            payload["supporting_raw"].pop()
         _write(path, payload)
         with pytest.raises(MlflowProjectionError):
             build_stem_pilot_projection(stage)
@@ -298,13 +350,15 @@ def test_summary_rejects_song_csv_from_another_generation(evidence):
     comparisons, prepared = evidence
     pair = "_vs_".join(PAIRS[0])
     path = comparisons / pair / "paired_per_song.csv"
-    path.write_text(path.read_text().replace(",0.1\n", ",-0.1\n", 1))
+    path.write_text(path.read_text().replace(",0.166667,", ",-0.166667,", 1))
     with staged_summary_snapshot(comparisons, prepared) as stage:
-        with pytest.raises(MlflowProjectionError, match="does not match paired song"):
+        with pytest.raises(MlflowProjectionError, match="delta disagrees with event counts"):
             build_stem_pilot_projection(stage)
 
 
-@pytest.mark.parametrize("mutation", ["outcome", "counts", "defined_population", "same_input"])
+@pytest.mark.parametrize(
+    "mutation", ["outcome", "counts", "subset_counts", "defined_population", "same_input"]
+)
 def test_rejects_inconsistent_expansion_evidence(evidence, mutation):
     comparisons, prepared = evidence
     left, right = PAIRS[-1] if mutation == "same_input" else PAIRS[0]
@@ -318,6 +372,8 @@ def test_rejects_inconsistent_expansion_evidence(evidence, mutation):
         for row in (summary["primary"], decision["defined_primary"]):
             row[left].update(tp=50000000, fp=50000000, fn=50000000)
             row[right].update(tp=51999999, fp=48000001, fn=48000001)
+    elif mutation == "subset_counts":
+        decision["defined_primary"][left]["tp"] += 1
     elif mutation == "defined_population":
         decision["defined_primary"]["pairable_song_count"] -= 1
     else:
@@ -328,6 +384,22 @@ def test_rejects_inconsistent_expansion_evidence(evidence, mutation):
         pytest.raises(MlflowProjectionError),
     ):
         build_stem_pilot_projection(stage)
+
+
+def test_rejects_incomplete_supporting_song_evidence(evidence):
+    comparisons, prepared = evidence
+    pair = "_vs_".join(PAIRS[0])
+    with staged_summary_snapshot(comparisons, prepared) as stage:
+        csv_path = stage / f"{pair}__paired_per_song.csv"
+        lines = csv_path.read_text().splitlines(keepends=True)
+        lines.pop(next(i for i, line in enumerate(lines) if ",aligned,100," in line))
+        csv_path.write_text("".join(lines))
+        json_path = stage / f"{pair}__summary.json"
+        payload = strict_json_loads(json_path.read_bytes())
+        payload["pairing"]["paired_song_row_count"] -= 1
+        _write(json_path, payload)
+        with pytest.raises(MlflowProjectionError, match="incomplete paired song grid"):
+            build_stem_pilot_projection(stage)
 
 
 def test_pipeline_metrics_bytes_distinguish_summary_lookup_identity(evidence):

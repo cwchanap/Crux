@@ -44,7 +44,9 @@ SHA_A = "a" * 64
 SHA_B = "b" * 64
 
 
-def _fake_manifests() -> tuple[LoadedReferenceSetManifest, LoadedReferenceTimingManifest]:
+def _fake_manifests(
+    source_audio_sha256=SHA_A,
+) -> tuple[LoadedReferenceSetManifest, LoadedReferenceTimingManifest]:
     rows = []
     for simfile_id in (10, 20, 30):
         rows.append(
@@ -53,7 +55,7 @@ def _fake_manifests() -> tuple[LoadedReferenceSetManifest, LoadedReferenceTiming
                     "selected_chart_key": f"{simfile_id}/chart.dtx",
                     "selected_chart_content_hash": SHA_A,
                     "source_audio_key": f"{simfile_id}/audio.wav",
-                    "source_audio_content_hash": SHA_A,
+                    "source_audio_content_hash": source_audio_sha256,
                     "source_endpoint_sha256": SHA_A,
                     "source_bucket": "simfile-dtx",
                 },
@@ -1571,6 +1573,8 @@ def test_prepared_tf215_scope_reports_and_cache_identity(tmp_path, monkeypatch):
     # Use a real canonical WAV and content-addressed source cache across all selections.
     canonical = (Path(__file__).parents[1] / "fixtures/oaf_tf1_smoke/canonical.wav").read_bytes()
     digest = sha256(canonical).hexdigest()
+    reference, _ = _fake_manifests(digest)
+    monkeypatch.setattr(runner, "load_reference_set_manifest", lambda _: reference)
     mappings = {sid: _reference_mapping(sid, digest) for sid in (10, 20)}
     monkeypatch.setattr(runner, "preflight_reference_mappings", lambda *_args, **_kwargs: mappings)
     cache_key = f"sha256/{digest[:2]}/{digest}"
@@ -1579,13 +1583,14 @@ def test_prepared_tf215_scope_reports_and_cache_identity(tmp_path, monkeypatch):
     source_path.write_bytes(canonical)
     shared = manifest_path.parent / "drums.wav"
     shared.write_bytes(canonical)
-    monkeypatch.setattr(
-        runner,
-        "resolve_source_audio",
-        lambda row, *_args, load_body, **_kwargs: ResolvedSourceAudio(
+
+    def resolve(row, *_args, load_body, source_audio_content_hash, **_kwargs):
+        assert row["source_audio_content_hash"] == source_audio_content_hash == digest
+        return ResolvedSourceAudio(
             source_path, row["source_audio_key"], digest, 1.0, canonical if load_body else None
-        ),
-    )
+        )
+
+    monkeypatch.setattr(runner, "resolve_source_audio", resolve)
 
     def write_manifest(ids, *, failed=(), lock=SHA_B, canonical_sha=digest):
         members = [

@@ -280,7 +280,10 @@ measurements describe agreement with frozen authored charts for
 Summary lookup uses `crux.comparison_id`, projection version, scope and
 `crux.record_type=paired_summary`. The comparison identity includes the six
 final snapshot digests, the preparation metrics digests and the pipeline
-timing digest. A missing pipeline timing file has an explicit null digest.
+timing digest. The version 2 pilot comparison format includes per-song event
+counts in the paired CSV and has a distinct publication identity. Regenerate
+the seven comparisons from the retained cohort reports before publishing in
+this format. A missing pipeline timing file has an explicit null digest.
 Other changes to uploaded bytes under an existing finished identity yield
 `run_conflict`. Keep the source evidence frozen while regenerating and
 publishing. For remote signoff, download the artifacts and compare digests

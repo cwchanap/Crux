@@ -19,9 +19,16 @@ from src.benchmark.input_view import (
     materialize_derived_audio,
     materialize_full_mix_audio,
     parse_canonical_wav,
+    read_input_view_artifact,
 )
 
 MANIFEST_SCHEMA = "crux.input-view-manifest/v1"
+
+
+def test_retained_artifact_rejects_fifo_without_waiting_for_writer(tmp_path):
+    os.mkfifo(tmp_path / "pipe.wav")
+    with pytest.raises(ValueError, match="readable in-root regular artifact"):
+        read_input_view_artifact(tmp_path, "pipe.wav")
 
 
 def canonical_wav_bytes(

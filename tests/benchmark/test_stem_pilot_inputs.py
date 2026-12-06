@@ -2,6 +2,7 @@ import json
 import shutil
 import wave
 from dataclasses import replace
+from errno import ENOSPC
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -9,18 +10,18 @@ from types import SimpleNamespace
 import pytest
 
 from src.benchmark import stem_pilot_inputs as pilot
-from src.benchmark.corpus_cache import ResolvedSourceAudio
-from src.benchmark.input_view import load_materialized_audio
+from src.benchmark.corpus_cache import CacheBodyReadError, ResolvedSourceAudio
+from src.benchmark.input_view import load_materialized_audio, materialize_derived_audio
 from src.benchmark.separators import SeparatedStem, StemQc
 
 
-def _wav():
+def _wav(sample=1):
     body = BytesIO()
     with wave.open(body, "wb") as wav:
         wav.setnchannels(1)
         wav.setsampwidth(2)
         wav.setframerate(44100)
-        wav.writeframes(b"\x01\x00" * 64)
+        wav.writeframes(sample.to_bytes(2, "little") * 64)
     return body.getvalue()
 
 
@@ -88,7 +89,7 @@ def pilot_fixture(tmp_path, monkeypatch):
     calls = []
     failures = set()
     qc = StemQc(44100, 64, 1, 64 / 44100, -12.0, 0.4, False)
-    wav = _wav()
+    wav_by_view = {"full_mix": _wav(1), "spleeter": _wav(2), "htdemucs": _wav(3)}
 
     def separate(path, *, source_audio_sha256, source_duration_sec, runtime, cache_root):
         name = runtime.lock.separator_id
@@ -98,13 +99,15 @@ def pilot_fixture(tmp_path, monkeypatch):
         native = cache_root / "native" / name / source_audio_sha256 / runtime.lock.sha256
         hit = native.exists()
         native.parent.mkdir(parents=True, exist_ok=True)
-        native.write_bytes(wav)
+        wav = wav_by_view["spleeter" if name == pilot.SPLEETER_SEPARATOR_ID else "htdemucs"]
+        if not hit:
+            native.write_bytes(wav)
         return SeparatedStem(
             name, source_audio_sha256, runtime.lock.sha256, native, pilot.sha256_hex(wav), qc, hit
         )
 
-    def canonical(source, path, *, input_root, input_view_id, max_input_audio_frames):
-        path.write_bytes(wav)
+    def canonical(source, path, *, input_root, input_view_id, max_input_audio_frames, content=None):
+        path.write_bytes(wav_by_view["full_mix"] if content is None else content)
         return load_materialized_audio(
             path,
             source_audio_id=source.source_audio_id,
@@ -119,7 +122,7 @@ def pilot_fixture(tmp_path, monkeypatch):
     monkeypatch.setattr(
         pilot,
         "materialize_derived_audio",
-        lambda source, _stem, path, **kw: canonical(source, path, **kw),
+        lambda source, stem, path, **kw: canonical(source, path, content=stem, **kw),
     )
     kwargs = dict(
         scope=scope,
@@ -135,7 +138,12 @@ def pilot_fixture(tmp_path, monkeypatch):
         htdemucs_model_root=tmp_path / "ht-models",
     )
     return SimpleNamespace(
-        kwargs=kwargs, sources=sources, calls=calls, failures=failures, references=references
+        kwargs=kwargs,
+        sources=sources,
+        calls=calls,
+        failures=failures,
+        references=references,
+        wav_by_view=wav_by_view,
     )
 
 
@@ -160,7 +168,10 @@ def test_prep_selects_frozen_rank_prefix_in_all_views(pilot_fixture, limit):
         assert metrics["prepared_manifest_sha256"] == prepared.sha256
         for record in metrics["rows"]:
             assert record["disposition"] == "ready"
-            assert record["canonical_bytes"] == len(_wav())
+            assert record["canonical_bytes"] == len(f.wav_by_view[name])
+            manifest = record["input_manifest"]
+            assert manifest["input_audio_sha256"] == pilot.sha256_hex(f.wav_by_view[name])
+            assert (path.parent / manifest["input_audio_path"]).read_bytes() == f.wav_by_view[name]
             if name != "full_mix":
                 assert record["cache_hit"] is False
                 assert record["cold_separation_seconds"] >= 0
@@ -217,7 +228,7 @@ def test_progress_checkpoint_preserves_cold_cost_and_native_cache(pilot_fixture,
     canonical_file = root / row.input_manifest.input_audio_path
     canonical_file.unlink()
     pilot.prepare_stem_pilot_inputs(**f.kwargs, limit=3)
-    assert canonical_file.read_bytes() == _wav()
+    assert canonical_file.read_bytes() == f.wav_by_view["spleeter"]
     assert manifest.with_name("preparation-metrics.json").read_bytes() == prior_metrics
 
     # An independent population shares native stems but did not measure their cold cost.
@@ -272,6 +283,62 @@ def test_separator_storage_failure_leaves_preparation_resumable(pilot_fixture, m
     )
 
 
+def test_transient_cache_read_leaves_row_retryable(pilot_fixture, monkeypatch):
+    f = pilot_fixture
+    original = pilot.resolve_source_audio
+
+    def unreadable(*args, **kwargs):
+        raise CacheBodyReadError("temporary cache read failure")
+
+    monkeypatch.setattr(pilot, "resolve_source_audio", unreadable)
+    with pytest.raises(CacheBodyReadError):
+        pilot.prepare_stem_pilot_inputs(**f.kwargs, limit=1)
+    manifest = f.kwargs["output_root"] / "full_mix" / "prepared-input-manifest.json"
+    assert not manifest.exists()
+    assert _metrics(manifest)["rows"][0]["disposition"] == "pending"
+    monkeypatch.setattr(pilot, "resolve_source_audio", original)
+    assert pilot.prepare_stem_pilot_inputs(**f.kwargs, limit=1)["full_mix"] == manifest
+    assert _metrics(manifest)["rows"][0]["disposition"] == "ready"
+
+
+def test_canonical_output_disk_full_preserves_separation_checkpoint(pilot_fixture, monkeypatch):
+    f = pilot_fixture
+    write = Path.write_bytes
+
+    def write_with_disk_full(path, content):
+        if path.name == "canonical.wav" and path.parent.parent.name == "spleeter":
+            raise OSError(ENOSPC, "no space for the staged WAV")
+        return write(path, content)
+
+    with monkeypatch.context() as m:
+        m.setattr(Path, "write_bytes", write_with_disk_full)
+        m.setattr(pilot, "materialize_derived_audio", materialize_derived_audio)
+        with pytest.raises(OSError, match="no space for the staged WAV"):
+            pilot.prepare_stem_pilot_inputs(**f.kwargs, limit=1)
+    manifest = f.kwargs["output_root"] / "spleeter" / "prepared-input-manifest.json"
+    assert not manifest.exists()
+    assert _metrics(manifest)["rows"][0]["disposition"] == "separated"
+    pilot.prepare_stem_pilot_inputs(**f.kwargs, limit=1)
+    assert _metrics(manifest)["rows"][0]["disposition"] == "ready"
+
+
+def test_native_stem_digest_mismatch_does_not_replace_checkpoint(pilot_fixture, monkeypatch):
+    f = pilot_fixture
+    original = pilot.run_spleeter_drums
+
+    def replaced(*args, **kwargs):
+        stem = original(*args, **kwargs)
+        stem.path.write_bytes(f.wav_by_view["htdemucs"])
+        return stem
+
+    monkeypatch.setattr(pilot, "run_spleeter_drums", replaced)
+    with pytest.raises(ValueError, match="native stem differs from verified separation"):
+        pilot.prepare_stem_pilot_inputs(**f.kwargs, limit=1)
+    manifest = f.kwargs["output_root"] / "spleeter" / "prepared-input-manifest.json"
+    assert not manifest.exists()
+    assert _metrics(manifest)["rows"][0]["disposition"] == "pending"
+
+
 def test_attestation_failure_never_freezes_a_failed_song(pilot_fixture, monkeypatch):
     f = pilot_fixture
     separator = pilot.run_spleeter_drums
@@ -321,7 +388,7 @@ def test_materialization_after_relocation_and_shared_cleanup(pilot_fixture, tmp_
     destination = moved / "runner" / "input.wav"
     kwargs = {"cache_dir": new_cache, "max_input_audio_frames": 64}
     audio = pilot.materialize_prepared_audio(prepared, row, source, destination, **kwargs)
-    assert destination.read_bytes() == shared.read_bytes() == _wav()
+    assert destination.read_bytes() == shared.read_bytes() == f.wav_by_view["spleeter"]
     assert audio.input_audio_sha256 == manifest.input_audio_sha256
     destination.unlink()
     assert shared.is_file()

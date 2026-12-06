@@ -656,15 +656,15 @@ def test_materialize_oaf_full_mix_uses_pinned_resampling_and_canonical_wav(
     original_load = input_view_module.librosa.load
     original_write = input_view_module.soundfile.write
     load_calls: list[tuple[Path, dict[str, object]]] = []
-    write_calls: list[tuple[Path, int, dict[str, object]]] = []
+    write_calls: list[tuple[BytesIO, int, dict[str, object]]] = []
 
     def wrapped_load(path: Path, **kwargs: object):
         load_calls.append((path, kwargs))
         return original_load(path, **kwargs)
 
-    def wrapped_write(path: Path, data: object, samplerate: int, **kwargs: object) -> None:
-        write_calls.append((path, samplerate, kwargs))
-        original_write(path, data, samplerate, **kwargs)
+    def wrapped_write(buffer: BytesIO, data: object, samplerate: int, **kwargs: object) -> None:
+        write_calls.append((buffer, samplerate, kwargs))
+        original_write(buffer, data, samplerate, **kwargs)
 
     monkeypatch.setattr(input_view_module.librosa, "load", wrapped_load)
     monkeypatch.setattr(input_view_module.soundfile, "write", wrapped_write)
@@ -684,13 +684,11 @@ def test_materialize_oaf_full_mix_uses_pinned_resampling_and_canonical_wav(
             {"sr": 44100, "mono": True, "res_type": "soxr_hq"},
         )
     ]
-    assert write_calls == [
-        (
-            output_path,
-            44100,
-            {"format": "WAV", "subtype": "PCM_16"},
-        )
-    ]
+    [(encoded, rate, options)] = write_calls
+    assert isinstance(encoded, BytesIO)
+    assert encoded.getvalue() == output_path.read_bytes()
+    assert rate == 44100
+    assert options == {"format": "WAV", "subtype": "PCM_16"}
     assert audio.path == output_path
     assert audio.source_audio_id == source.source_audio_id
     assert audio.source_audio_sha256 == source_digest
