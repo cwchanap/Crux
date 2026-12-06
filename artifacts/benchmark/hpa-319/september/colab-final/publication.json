@@ -1,0 +1,20 @@
+{
+  "experiment": "crux-benchmark",
+  "experiment_id": "0",
+  "notebook_sha256": "0a74fc9dbad4485ad579b9ec8e587b1b56489286fef5256ce6bdb30d569ee1f9",
+  "publication_wall_seconds": 694.8029132030024,
+  "revision": "4644f3eb899d05fab0798ce0927cd9852590075a",
+  "run_ids": {
+    "muscriptor_full_mix": "fb8d001fa8bd4b65993e5ffc5c42921e",
+    "muscriptor_htdemucs": "a564606fe52f4c35b65ba413b12203f1",
+    "muscriptor_spleeter": "73193cf346484677b2c85849dce1053f",
+    "oaf_full_mix": "5ed067111e0a4aa8ad1e0268d79cec01",
+    "oaf_htdemucs": "541eb7f3983e480584260e0bac94feed",
+    "oaf_spleeter": "a068825639be45f08c22acae448f95bf",
+    "summary": "79db6a07a5904b7e841857085700859f"
+  },
+  "scope_sha256": "e215d8070d38b325b66a6dbaccbfbbe291c965eb683e6922b4692574ef06f666",
+  "status": "verified",
+  "tracking_uri": "https://dagshub.com/cwchanap/Crux.mlflow",
+  "verified_passes": 2
+}

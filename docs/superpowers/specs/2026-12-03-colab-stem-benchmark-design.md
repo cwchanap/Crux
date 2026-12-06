@@ -111,13 +111,15 @@ Read back all seven runs from Colab, verify tags/counts/metrics and downloaded a
 
 ## End-to-end acceptance
 
-- [ ] MCP observes the initial real Colab feasibility spike before package implementation, including fresh-venv separator re-attestation, then the six-combination integration check and final 30-song experiment. Replacement GPU runtime drift is handled by a newly attested single-lock view, never mixed or bypassed.
-- [ ] All six final cohorts contain exactly the fixed 30 terminal IDs with explicit failures/exclusions and matching source/reference lineage. Valid partial cohorts (exit 1) remain publishable, preparation failures are classified correctly, and failed/pending or empty-pair evidence cannot count as success. Both models consume identical bytes per song/view; each model's three views retain one verified configuration.
-- [ ] All seven comparisons validate identities, preserve typed event counts, report exact populations/exclusion IDs, and reconcile pooled primary/supporting results. The declared expansion screen and win/tie/loss counts are reported for all four stem comparisons.
-- [ ] A real Colab interruption, successful Drive sync/restore, and resume preserve compatible retained predictions. Missing/corrupt evidence and changed input/config/runtime tests cannot produce stale reuse; the documented sync-loss limit remains explicit.
-- [ ] DagsHub contains six cohort runs and one distinct summary with scope grouping, metrics, provenance, and all uniquely named comparison artifacts. Fresh readback matches local evidence; repeated publication returns the same seven IDs. Tests verify that adding/removing the grouping tag cannot create duplicate completed cohort runs.
-- [ ] MCP captures the completed Colab stages and DagsHub's six model/input labels and comparison results. This is the screenshot visual check; no product mockup, native-platform matrix, or human acceptance is required.
-- [ ] The findings file links all seven runs and evidence, explains accuracy/runtime/reference limits, and applies the predeclared expansion rule without initiating a full-corpus run.
+- [x] MCP observes the initial real Colab feasibility spike before package implementation, including fresh-venv separator re-attestation, then the six-combination integration check and final 30-song experiment. Replacement GPU runtime drift is handled by a newly attested single-lock view, never mixed or bypassed.
+- [x] All six final cohorts contain exactly the fixed 30 terminal IDs with explicit failures/exclusions and matching source/reference lineage. Valid partial cohorts (exit 1) remain publishable, preparation failures are classified correctly, and failed/pending or empty-pair evidence cannot count as success. Both models consume identical bytes per song/view; each model's three views retain one verified configuration.
+- [x] All seven comparisons validate identities, preserve typed event counts, report exact populations/exclusion IDs, and reconcile pooled primary/supporting results. The declared expansion screen and win/tie/loss counts are reported for all four stem comparisons.
+- [x] A real Colab interruption, successful Drive sync/restore, and resume preserve compatible retained predictions. Missing/corrupt evidence and changed input/config/runtime tests cannot produce stale reuse; the documented sync-loss limit remains explicit.
+- [x] DagsHub contains six cohort runs and one distinct summary with scope grouping, metrics, provenance, and all uniquely named comparison artifacts. Fresh readback matches local evidence; repeated publication returns the same seven IDs. Tests verify that adding/removing the grouping tag cannot create duplicate completed cohort runs.
+- [x] MCP captures the completed Colab stages and DagsHub's six model/input labels and comparison results. This is the screenshot visual check; no product mockup, native-platform matrix, or human acceptance is required.
+- [x] The findings file links all seven runs and evidence, explains accuracy/runtime/reference limits, and applies the predeclared expansion rule without initiating a full-corpus run.
+
+The findings link the original scope, retained phase and readback evidence, seven DagsHub runs and three screenshots. [Measured findings](../../benchmark/colab-stem-pilot-findings.md)
 
 ## Boundaries and references
 

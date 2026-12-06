@@ -1,0 +1,51 @@
+CRUX_PR40_QA_REVISION 4644f3eb899d05fab0798ce0927cd9852590075a
+uv run --no-sync pytest -q --durations=12 -o addopts= tests/benchmark/test_oaf_corpus_run.py tests/benchmark/test_oaf_corpus_run_acceptance.py tests/benchmark/test_oaf_corpus_run_branches.py tests/benchmark/test_oaf_corpus_run_coverage.py tests/benchmark/test_muscriptor_corpus_run.py tests/benchmark/test_muscriptor_corpus_run_acceptance.py tests/benchmark/test_muscriptor_corpus_run_coverage.py tests/benchmark/test_muscriptor_comparison.py tests/benchmark/test_muscriptor_comparison_coverage.py tests/benchmark/test_cross_comparison.py tests/benchmark/test_cross_comparison_coverage.py tests/benchmark/test_published_comparison.py tests/benchmark/test_separation_pilot.py tests/benchmark/test_separation_pilot_acceptance.py tests/benchmark/test_separation_handoff.py tests/benchmark/test_separation_comparison.py tests/benchmark/test_mlflow_export.py tests/benchmark/test_input_view.py tests/benchmark/test_separators.py tests/test_cli_benchmark.py tests/benchmark/test_stem_pilot_inputs.py tests/benchmark/test_stem_pilot_mlflow.py
+warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
+........................................................................ [  4%]
+........................................................................ [  9%]
+........................................................................ [ 14%]
+........................................................................ [ 19%]
+........................................................................ [ 24%]
+........................................................................ [ 29%]
+........................................................................ [ 34%]
+........................................................................ [ 39%]
+........................................................................ [ 44%]
+........................................................................ [ 49%]
+........................................................................ [ 54%]
+........................................................................ [ 59%]
+........................................................................ [ 64%]
+........................................................................ [ 69%]
+........................................................................ [ 74%]
+........................................................................ [ 79%]
+........................................................................ [ 84%]
+........................................................................ [ 89%]
+........................................................................ [ 94%]
+........................................................................ [ 99%]
+..........                                                               [100%]
+============================= slowest 12 durations =============================
+18.61s call     tests/benchmark/test_oaf_corpus_run.py::test_materialize_oaf_full_mix_uses_pinned_resampling_and_canonical_wav
+7.78s call     tests/benchmark/test_separation_pilot.py::test_task6_resume_detects_immutable_prediction_conflict_before_mapping
+7.62s call     tests/benchmark/test_separation_pilot.py::test_task6_resume_exact_stem_and_prediction_skips_separator_and_oaf
+7.45s call     tests/benchmark/test_separation_pilot.py::test_task6_resume_valid_stem_without_prediction_reinfers_only_missing_view
+7.40s call     tests/benchmark/test_separation_pilot.py::test_task6_resume_recovers_ledger_after_crash_between_snapshot_boundaries
+7.40s call     tests/benchmark/test_separation_pilot.py::test_pilot_attests_each_separator_once_before_snapshot_or_rtf
+7.37s call     tests/benchmark/test_separation_pilot.py::test_task6_resume_rejects_immutable_identity_mismatches[run_row_identity-prediction_invalid-prediction_output_conflict]
+7.28s call     tests/benchmark/test_separation_pilot.py::test_task6_resume_rejects_current_audio_identity_mismatch
+7.26s call     tests/benchmark/test_separation_pilot.py::test_task6_postflight_root_drift_restores_resume_preimages_byte_for_byte
+7.25s call     tests/benchmark/test_separation_pilot.py::test_task6_resume_rejects_immutable_identity_mismatches[stem_hash-stem_invalid-stem_identity_invalid]
+4.79s call     tests/benchmark/test_cross_comparison.py::test_publish_cross_comparisons_executes_real_driver_summary_shapes
+4.45s call     tests/benchmark/test_separation_handoff.py::test_finalize_uses_caller_supplied_cache_owner_for_retained_stems
+1450 passed in 374.23s (0:06:14)
+CRUX_PR40_COLAB_PYTEST_EXIT=0
+uv run --no-sync ruff check .
+All checks passed!
+warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
+EXIT=0
+uv run --no-sync ruff format --check src tests
+191 files already formatted
+warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
+EXIT=0
+uv run --no-sync pylint --errors-only src
+warning: The `tool.uv.dev-dependencies` field (used in `pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
+EXIT=0
+CRUX_PR40_COLAB_QUALITY_CHECKS_OK=True
