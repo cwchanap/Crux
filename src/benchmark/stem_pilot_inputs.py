@@ -116,6 +116,10 @@ class PreparedInputManifest:
     rows: tuple[PreparedInputRow, ...]
 
 
+class PreparedInputStagingError(OSError):
+    """The runner could not write its private copy of a verified prepared WAV."""
+
+
 def _members(count):
     return [
         {"rank": rank, "simfile_id": simfile_id}
@@ -259,8 +263,11 @@ def materialize_prepared_audio(
     audio, content = _verified_audio(
         root, manifest, source_audio, cache_dir, output_path, max_input_audio_frames
     )
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    atomic_replace_bytes(output_path, content)
+    try:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_replace_bytes(output_path, content)
+    except OSError as error:
+        raise PreparedInputStagingError("could not stage the prepared input WAV") from error
     return audio
 
 

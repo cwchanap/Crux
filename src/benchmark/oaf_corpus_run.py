@@ -87,7 +87,11 @@ from src.benchmark.reference_timing_manifest import (
     load_reference_timing_manifest,
 )
 from src.benchmark.reports import write_cohort_reports
-from src.benchmark.stem_pilot_inputs import load_prepared_input_manifest, materialize_prepared_audio
+from src.benchmark.stem_pilot_inputs import (
+    PreparedInputStagingError,
+    load_prepared_input_manifest,
+    materialize_prepared_audio,
+)
 from src.benchmark.taxonomy import (
     DTX_LANE_MAP_VERSION,
     OAF_PREDICTION_MAP,
@@ -1124,13 +1128,17 @@ def _build_run_header(
 
 
 def _fatal_outcome(
-    *, failure_code: str | None = None, failure_detail: BaseException | None = None
+    *,
+    failure_code: str | None = None,
+    failure_detail: BaseException | None = None,
+    run_id: str | None = None,
+    run_path: Path | None = None,
 ) -> OafCorpusRunOutcome:
     return OafCorpusRunOutcome(
         overall_status="failed",
         exit_code=2,
-        run_id=None,
-        run_path=None,
+        run_id=run_id,
+        run_path=run_path,
         reports_path=None,
         success_count=0,
         failed_count=0,
@@ -1504,6 +1512,7 @@ def run_oaf_corpus(
     stop_after_poison = False
     fatal_backend_error = False
     fatal_run_error = False
+    staging_error: PreparedInputStagingError | None = None
     interrupted_error: BaseException | None = None
     close_error: dict[str, str] | None = None
     try:
@@ -1561,6 +1570,10 @@ def run_oaf_corpus(
                         cache_dir=request.cache_dir,
                         max_input_audio_frames=config.max_input_audio_frames,
                     )
+            except PreparedInputStagingError as error:
+                _remove_temporary_input(canonical_path, input_root)
+                staging_error = error
+                break
             except (OSError, RuntimeError, TypeError, ValueError) as error:
                 _set_failed(item, "canonical_input_failed", error)
                 _remove_temporary_input(canonical_path, input_root)
@@ -1748,6 +1761,16 @@ def run_oaf_corpus(
                 close_error = _bounded_close_error(error)
                 if interrupted_error is None:
                     interrupted_error = error
+
+    if staging_error is not None:
+        if interrupted_error is not None:
+            raise interrupted_error
+        return _fatal_outcome(
+            failure_code="prepared_input_staging_failed",
+            failure_detail=staging_error,
+            run_id=run_id,
+            run_path=run_path,
+        )
 
     if stop_after_poison:
         for state in eligible_states:
