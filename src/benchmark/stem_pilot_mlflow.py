@@ -30,6 +30,7 @@ from src.benchmark.mlflow_export import (
     MlflowProjectionError,
     finalize_projection,
 )
+from src.benchmark.muscriptor_comparison import expansion_screen_outcome
 from src.benchmark.published_comparison import COMPARISON_SCHEMA
 from src.benchmark.stem_pilot_inputs import (
     RANKED_SIMFILE_IDS,
@@ -239,10 +240,44 @@ def _validate_pair_csvs(stage, pair, left, right, pairing, decision):
             )
 
 
+def _validate_expansion_decision(summary, left, right):
+    decision = summary["decision"]
+    count = len(decision["defined_ids"])
+    row = decision["defined_primary"]
+    left_counts = right_counts = None
+    if count:
+        _require(
+            isinstance(row, dict)
+            and (row["mode"], row["tolerance_ms"], row["pairable_song_count"])
+            == ("raw", 50, count),
+            "invalid defined primary population",
+        )
+        primary = summary["primary"]
+        for side in (left, right):
+            for key in ("tp", "fp", "fn"):
+                value, total = row[side][key], primary[side][key]
+                _require(
+                    type(value) is int and type(total) is int and 0 <= value <= total,
+                    "invalid defined primary event counts",
+                )
+        if count == primary["pairable_song_count"]:
+            _require(row == primary, "defined primary differs from the full success intersection")
+        left_counts, right_counts = row[left], row[right]
+    else:
+        _require(row is None, "empty decision set has pooled primary evidence")
+    expected = expansion_screen_outcome(count, decision["wins"], left_counts, right_counts)
+    _require(
+        decision["outcome"] == expected,
+        "expansion decision does not match the defined event counts",
+    )
+
+
 def _pipeline_metrics(stage, cohorts, metrics):
-    if not (stage / PIPELINE_METRICS).exists():
-        return []
-    timings = _json(stage / PIPELINE_METRICS)
+    try:
+        content = read_regular_file_no_follow(stage / PIPELINE_METRICS)
+    except FileNotFoundError:
+        return None
+    timings = strict_json_loads(content)
     _require(set(timings) == set(COHORT_LABELS), "invalid pipeline timing population")
     for label, row in timings.items():
         _require(
@@ -258,7 +293,7 @@ def _pipeline_metrics(stage, cohorts, metrics):
             "invalid pipeline wall times",
         )
         _metrics(metrics, f"{label}.runtime", row)
-    return [PIPELINE_METRICS]
+    return sha256_hex(content)
 
 
 def _build_summary(stage):
@@ -326,11 +361,10 @@ def _build_summary(stage):
             "invalid decision population",
         )
         if same_model:
-            _require(
-                decision["outcome"] in {"pass", "does_not_pass", "inconclusive"},
-                "missing expansion decision",
-            )
+            _validate_expansion_decision(summary, left, right)
             decisions[pair] = decision["outcome"]
+        else:
+            _require(decision["outcome"] is None, "same-input comparison has an expansion decision")
         _metrics(metrics, f"{pair}.pairing", pairing)
         _metrics(metrics, f"{pair}.primary", primary)
         _metrics(metrics, f"{pair}.decision", decision)
@@ -349,13 +383,6 @@ def _build_summary(stage):
         }
         for label in COHORT_LABELS
     ]
-    identity = {
-        "comparison_version": COMPARISON_SCHEMA,
-        "scope_sha256": SCOPE_SHA256,
-        "cohorts": ordered,
-        "preparation_metrics_sha256": evidence,
-    }
-    comparison_id = sha256_hex(canonical_json_bytes(identity))
     for view, cost in costs.items():
         _metrics(metrics, f"preparation.{view}", cost)
     for label, model in cohorts.items():
@@ -369,12 +396,20 @@ def _build_summary(stage):
         )
         if _number(seconds) and separation is not None:
             metrics[f"{label}.observed_separator_plus_model_seconds"] = seconds + separation
-    timing_artifacts = _pipeline_metrics(stage, cohorts, metrics)
+    timing_sha = _pipeline_metrics(stage, cohorts, metrics)
+    identity = {
+        "comparison_version": COMPARISON_SCHEMA,
+        "scope_sha256": SCOPE_SHA256,
+        "cohorts": ordered,
+        "preparation_metrics_sha256": evidence,
+        "pipeline_metrics_sha256": timing_sha,
+    }
+    comparison_id = sha256_hex(canonical_json_bytes(identity))
     result = {
         **identity,
         "comparison_id": comparison_id,
         "candidate_reference_policy": "fixed_candidates_not_listening_reviewed",
-        "pipeline_timing_available": bool(timing_artifacts),
+        "pipeline_timing_available": timing_sha is not None,
         "models": cohorts,
         "preparation": costs,
         "decisions": decisions,
@@ -391,9 +426,11 @@ def _build_summary(stage):
     }
     names = [f"{a}_vs_{b}__{name}" for a, b in PAIRS for name in PAIR_FILES]
     names.extend(f"{v}__{name}" for v in VIEW_IDS for name in PREPARATION_FILES)
+    if timing_sha is not None:
+        names.append(PIPELINE_METRICS)
     artifacts = tuple(
         PublishedArtifact(stage / name, sha256_hex(read_regular_file_no_follow(stage / name)))
-        for name in [*names, *timing_artifacts, SUMMARY_NAME]
+        for name in [*names, SUMMARY_NAME]
     )
     return finalize_projection(
         f"pilot-paired-summary-{comparison_id}", tags, metrics, artifacts, SUMMARY_SEARCH_TAG_KEYS

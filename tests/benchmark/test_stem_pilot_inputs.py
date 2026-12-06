@@ -84,6 +84,7 @@ def pilot_fixture(tmp_path, monkeypatch):
         )
 
     monkeypatch.setattr(pilot, "attest_separator_runtime", attest)
+    monkeypatch.setattr(pilot, "revalidate_separator_model_root", lambda runtime: None)
     calls = []
     failures = set()
     qc = StemQc(44100, 64, 1, 64 / 44100, -12.0, 0.4, False)
@@ -269,6 +270,32 @@ def test_separator_storage_failure_leaves_preparation_resumable(pilot_fixture, m
     assert all(
         row.input_manifest is not None for row in pilot.load_prepared_input_manifest(target).rows
     )
+
+
+def test_attestation_failure_never_freezes_a_failed_song(pilot_fixture, monkeypatch):
+    f = pilot_fixture
+    separator = pilot.run_spleeter_drums
+
+    def drifted(*args, **kwargs):
+        raise pilot.SeparatorExecutionError("separator_model_root_invalid")
+
+    monkeypatch.setattr(pilot, "run_spleeter_drums", drifted)
+    with pytest.raises(pilot.SeparatorExecutionError, match="separator_model_root_invalid"):
+        pilot.prepare_stem_pilot_inputs(**f.kwargs, limit=1)
+    target = f.kwargs["output_root"] / "spleeter" / "prepared-input-manifest.json"
+    assert not target.exists()
+    assert _metrics(target)["rows"][0]["disposition"] == "pending"
+
+    monkeypatch.setattr(pilot, "run_spleeter_drums", separator)
+    monkeypatch.setattr(pilot, "revalidate_separator_model_root", drifted)
+    with pytest.raises(pilot.SeparatorExecutionError, match="separator_model_root_invalid"):
+        pilot.prepare_stem_pilot_inputs(**f.kwargs, limit=1)
+    assert not target.exists()
+    assert "prepared_manifest_sha256" not in _metrics(target)
+
+    monkeypatch.setattr(pilot, "revalidate_separator_model_root", lambda runtime: None)
+    pilot.prepare_stem_pilot_inputs(**f.kwargs, limit=1)
+    assert pilot.load_prepared_input_manifest(target).rows[0].input_manifest is not None
 
 
 def test_materialization_after_relocation_and_shared_cleanup(pilot_fixture, tmp_path):

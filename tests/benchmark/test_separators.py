@@ -1452,6 +1452,39 @@ def test_separator_records_clipping_as_qc_warning_without_rejecting(
     assert "stem_clipping" in result.warnings
 
 
+@pytest.mark.parametrize("drift_at", ["before_launch", "during_inference"])
+def test_weight_drift_cannot_publish_a_reusable_stem(tmp_path, monkeypatch, drift_at):
+    separator = SPLEETER_SEPARATOR_ID
+    source = _source_wav(tmp_path)
+    model_root, files = _synthetic_model_root(tmp_path, separator)
+    runtime = _attested_runtime(separator, model_root=model_root, model_files=files)
+    weights = model_root / "4stems" / "model.data-00000-of-00001"
+    original = weights.read_bytes()
+    cache = tmp_path / "cache"
+    invocations = []
+
+    def render(workdir):
+        invocations.append(workdir)
+        if drift_at == "during_inference" and len(invocations) == 1:
+            weights.write_bytes(b"unexpected replacement")
+        _write_stem(workdir, separator_id=separator, samples=np.full((44100, 1), 0.25))
+
+    if drift_at == "before_launch":
+        weights.write_bytes(b"unexpected replacement")
+    _install_fake_popen(monkeypatch, _FakePopen(write_output=render))
+    try:
+        with pytest.raises(SeparatorExecutionError, match="separator_model_root_invalid"):
+            _run_separator(separator, source, cache_root=cache, runtime=runtime)
+        assert len(invocations) == (1 if drift_at == "during_inference" else 0)
+        assert not list(cache.rglob("drums.wav"))
+        weights.write_bytes(original)
+        recovered = _run_separator(separator, source, cache_root=cache, runtime=runtime)
+        assert not recovered.cache_hit
+        assert recovered.path.is_file()
+    finally:
+        runtime.close()
+
+
 def test_separator_cache_hit_bypasses_popen_but_reruns_qc(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

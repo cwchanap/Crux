@@ -50,6 +50,7 @@ from src.benchmark.separators import (
     AttestedSeparatorRuntime,
     SeparatorExecutionError,
     attest_separator_runtime,
+    revalidate_separator_model_root,
     run_htdemucs_drums,
     run_spleeter_drums,
 )
@@ -370,6 +371,8 @@ def _render_input(record, source, source_key, root, cache_dir, view, runtime, ch
             stem, elapsed = _separate(source, runtime, cache_dir)
         except SeparatorExecutionError as error:
             if error.code in {
+                "separator_model_root_invalid",
+                "separator_runtime_unattested",
                 "separator_staging_failed",
                 "separator_start_failed",
                 "stem_cache_unavailable",
@@ -481,6 +484,10 @@ def _prepare_view(root, header, sources, cache_dir, index, runtime):
             _parse_row(row, member, view)
         manifest_content = canonical_json_bytes({**header, "rows": rows}, trailing_newline=True)
         digest = sha256_hex(manifest_content)
+        if runtime is not None:
+            # Each cold row was already verified before its native stem was cached.
+            # This final check also covers resumptions using only retained rows.
+            revalidate_separator_model_root(runtime)
         if "prepared_manifest_sha256" in progress:
             if progress["prepared_manifest_sha256"] != digest:
                 raise ValueError("finalized preparation metrics differ from prepared inputs")

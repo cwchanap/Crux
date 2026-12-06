@@ -13,7 +13,7 @@ Keep a single active writer for the revision's Drive directory. Set `CRUX_PILOT_
 | 3 | `final` | `gpu` | Restore the six-cohort integration gate, preflight all 30 sources and both attestation pairs, prepare full mix and both stems, execute the three MuScriptor cohorts, then close the phase. |
 | 4 | `final` | `cpu` | Restore the final GPU handoff. Execute all three OaF cohorts back-to-back. Reconcile the six cohorts, compute seven comparisons, publish and read back all seven MLflow runs twice, run the repository checks and close the phase. |
 
-The CPU and GPU sections guard against running on the wrong accelerator. The integration phase calls `prepare-stem-pilot-inputs --limit 3`. The final phase uses the full ranked scope. The preparation CLI writes separate work roots for integration and final at `pilot/<revision>/<stage>/prepared/<lock-set-digest>/`. Both models use the same prepared manifests and canonical bytes. Within each stage, the three views share one prediction root per model. Integration uses `runs/{oaf,muscriptor}/` and final evaluation uses `runs/{oaf,muscriptor}-final/`. This preserves integration predictions when freshly generated stems differ under the same lock. Reuse a prediction in the final root only when its canonical input and runner identities validate. Each CLI closes its model process before the next starts. The CUDA worker uses the committed MuScriptor medium lock, float32 and its CC BY-NC 4.0 checkpoint. The CPU worker runs CPython 3.11.17 with TensorFlow 2.15.1.
+The CPU and GPU sections guard against running on the wrong accelerator. The integration phase calls `prepare-stem-pilot-inputs --limit 3`. The final phase uses the full ranked scope. The preparation CLI writes separate work roots for integration and final at `pilot/<revision>/<stage>/prepared/<lock-set-digest>/`. Both models use the same prepared manifests and canonical bytes. Within each stage, the three views share one prediction root per model. Integration uses `runs/{oaf,muscriptor}/` and final evaluation uses `runs/{oaf,muscriptor}-final/`. This preserves integration predictions when freshly generated stems differ under the same lock. During final setup, the notebook checks the full-mix integration predictions against the final prepared inputs and the active runtime before transferring compatible artifacts. Each CLI closes its model process before the next starts. The CUDA worker uses the committed MuScriptor medium lock, float32 and its CC BY-NC 4.0 checkpoint. The CPU worker runs CPython 3.11.17 with TensorFlow 2.15.1.
 
 On replacement GPU VMs the notebook rebuilds the two separator environments at the same paths. It checks the retained pair first. If the interpreter or environment fingerprint differs, it freezes a candidate pair in a fresh directory, compares the dependencies, model files, policy and command against the original pair, and requires a successful attestation. Fresh preparation runs under the new lock set, including the entire 30-song view in the final stage. The notebook retains the old evidence. Failed attestation, a missing companion, or a change to weights, config, platform or declared dependencies blocks execution. A replacement CPU runtime must produce a consistent three-view OaF set. Re-execute its three commands together and verify their actual runtime hashes.
 
@@ -37,7 +37,7 @@ Capture the completed CPU and GPU stages and the DagsHub six model/input labels 
 
 | Input | Where to find it |
 | --- | --- |
-| Ranked `scope.json` | Recovered byte-for-byte from the PR #39 generation command and the archived candidate CSV. Upload it to `/content/crux-stem-pilot/evidence/scope.json` with the Colab CLI, or point `RETAINED_SCOPE` to a copy in Drive. The notebook checks the original SHA-256. |
+| Ranked `scope.json` | Recovered byte-for-byte from the PR #39 generation command and the archived candidate CSV. Upload it to `/content/crux-stem-pilot/evidence/scope.json` with the Colab CLI, or point `RETAINED_SCOPE` to a copy in Drive. The notebook checks the original SHA-256. [Retained scope](../../artifacts/benchmark/hpa-319/september/oaf-fixed-candidate-metrics/scope.json) |
 | Reference and timing manifests | Drive `MyDrive/crux-hpa86/artifacts`, under `reference-set/manifests` and `reference-timing/manifests`. Their SHA-256 values match the frozen anchors. Drive lists the 180 corresponding event bodies under `reference-timing/events`. |
 | Source recordings | Stage the source cache from the retained evidence, or let the notebook recover the exact R2 keys from the verified timing rows. The integration uses the first three ranks. The final stage verifies all 30 sources. |
 
@@ -97,7 +97,7 @@ else:
 
 ## Preparing the historical separator inputs
 
-Stage each Task 0 `model.json` and its sibling `environment.json` in `/content/crux-stem-pilot/evidence/separators/{htdemucs,spleeter}/`. Stage the matching weights under `/content/crux-stem-pilot/model-cache/{htdemucs,spleeter}/`. The retained pairs are in `artifacts/benchmark/hpa-319/september/separators/<family>/` in the original evidence workspace. The dependency locks are tracked in the implementation checkout. The notebook verifies both historical lock digests, re-attests each pair and checks CUDA visibility on both interpreters before preparing a view.
+Extract each Task 0 `model.json` and `environment.json` from `lineage/htdemucs/` and `lineage/spleeter/` in the final evidence ZIP. Stage each pair in `/content/crux-stem-pilot/evidence/separators/{htdemucs,spleeter}/` and stage the matching weights under `/content/crux-stem-pilot/model-cache/{htdemucs,spleeter}/`. The dependency locks are tracked in the implementation checkout. The notebook verifies both historical lock digests, re-attests each pair and checks CUDA visibility on both interpreters before preparing a view. [Final evidence ZIP](../../artifacts/benchmark/hpa-319/september/colab-final/final-evidence.zip)
 
 ## Separator environment checks
 
@@ -157,7 +157,7 @@ Run the phase's cells with `colab exec -s SESSION -f SCRIPT`. Where the Drive mo
 
 The CLI can also upload the hash-verified scope, reference evidence, and source cache to VM-local storage. The notebook validates uploaded evidence and supports a cache restored at `SOURCE_CACHE` with `USE_STAGED_SOURCE_CACHE = True`.
 
-`google.colab.userdata.get` requires the Colab notebook UI. Verify access to the required Colab Secrets on the runtime before running the credentialed cells. Keep secret values out of CLI arguments and logs. [Colab Secrets API](https://github.com/googlecolab/colabtools/blob/main/google/colab/userdata.py)
+The credentialed cells try the runtime's existing process environment before using Colab Secrets. Bind credentials securely in the remote process for CLI-only runs. The fallback uses the Colab notebook UI. Keep secret values out of CLI arguments and logs. [Colab Secrets API](https://github.com/googlecolab/colabtools/blob/main/google/colab/userdata.py)
 
 ## Three-song CLI integration
 

@@ -26,6 +26,7 @@ from typing import Literal, TypeAlias
 
 from src.benchmark.artifact_io import (
     PublishedArtifact,
+    publish_immutable_file,
     read_regular_file_no_follow,
 )
 from src.benchmark.backend_identity import (
@@ -1227,6 +1228,67 @@ def _prediction_relative_path(path: Path, output_dir: Path) -> str:
         return path.as_posix()
 
 
+def seed_prepared_prediction(
+    source_run_path: Path,
+    simfile_id: int,
+    output_dir: Path,
+    *,
+    environment_sha256: str,
+) -> Path:
+    """Copy one verified prediction into the same measured environment's cache."""
+    environment = _require_hash(environment_sha256, "environment_sha256")
+    snapshot = parse_muscriptor_corpus_run(
+        read_regular_file_no_follow(source_run_path), expected_run_id=source_run_path.parent.name
+    )
+    if snapshot.get("environment_sha256") != environment:
+        raise ValueError("prediction producer environment differs from the requested environment")
+    identity = _cohort_identity_from_snapshot(snapshot)
+    rows = {row["simfile_id"]: row for row in snapshot["items"]}
+    row = rows.get(simfile_id)
+    if row is None or row.get("execution_disposition") not in {"inferred", "resumed"}:
+        raise ValueError("source run has no successful prediction for the requested song")
+
+    source_root = source_run_path.parents[2]
+    relative = prediction_path(
+        Path(),
+        simfile_id=simfile_id,
+        source_audio_sha256=row.get("source_audio_sha256"),
+        backend_descriptor_sha256=identity.backend_descriptor_sha256,
+        inference_config_sha256=snapshot["inference_config_sha256"],
+    )
+    scoped = Path("environments") / environment / relative
+    if row.get("prediction_path") == scoped.as_posix():
+        source = source_root / scoped
+    elif (
+        row.get("prediction_path") == relative.as_posix()
+        and row["execution_disposition"] == "inferred"
+    ):
+        # An older flat cache has no environment namespace. Only the run that
+        # actually inferred these particular bytes can establish their origin.
+        source = source_root / relative
+    else:
+        raise ValueError("prediction path or producer provenance does not match the source run")
+    content = read_regular_file_no_follow(source)
+    artifact = read_prediction_artifact(content)
+    if (
+        snapshot["inference_config"]["backend_descriptor_sha256"]
+        != identity.backend_descriptor_sha256
+        or artifact.prediction.descriptor.sha256 != identity.backend_descriptor_sha256
+        or dict(artifact.prediction.descriptor.payload) != snapshot["backend_descriptor"]
+        or any(
+            event.prediction_map_version != identity.prediction_map_version
+            for event in artifact.prediction.events
+        )
+        or not prediction_artifact_matches_run_row(
+            artifact, row, expected_input_view_id=identity.input_view_id
+        )
+    ):
+        raise ValueError("source prediction does not match the producing run")
+    target = output_dir / scoped
+    publish_immutable_file(target, content)
+    return target
+
+
 def _build_run_header(
     *,
     request: MuscriptorCorpusRunRequest,
@@ -1588,7 +1650,12 @@ def run_muscriptor_corpus(
         started_at=started_at,
     )
 
+    prediction_root = request.output_dir
+    environment_sha: str | None = None
     if prepared is not None:
+        # Custom adapters without measured provenance can score fresh outputs,
+        # but must never contribute a cache hit to a measured production run.
+        prediction_root = run_dir / "unmeasured"
         header["prepared_input_manifest_sha256"] = prepared.sha256
         header["include_simfile_ids"] = list(include_ids)
         if backend_factory is create_backend:
@@ -1599,7 +1666,9 @@ def run_muscriptor_corpus(
                     fatal_reason=f"runtime_environment_failed: {_bounded_error(error)}"
                 )
             header["runtime_environment"] = environment
-            header["environment_sha256"] = sha256_hex(canonical_json_bytes(environment))
+            environment_sha = sha256_hex(canonical_json_bytes(environment))
+            header["environment_sha256"] = environment_sha
+            prediction_root = request.output_dir / "environments" / environment_sha
 
     resume_rows: dict[int, Mapping[str, object]] = {}
     if request.resume and run_path.exists():
@@ -1622,6 +1691,28 @@ def run_muscriptor_corpus(
                     for row in prior_items
                     if isinstance(row, Mapping) and isinstance(row.get("simfile_id"), int)
                 }
+            if environment_sha is not None:
+                # Save attributable legacy predictions before checkpointing the
+                # run again. Flat resumed rows cannot establish producer identity.
+                for sid, row in resume_rows.copy().items():
+                    recorded_path = row.get("prediction_path")
+                    if not isinstance(recorded_path, str) or not recorded_path.startswith(
+                        "predictions/"
+                    ):
+                        continue
+                    if row.get("execution_disposition") == "inferred":
+                        try:
+                            seed_prepared_prediction(
+                                run_path,
+                                sid,
+                                request.output_dir,
+                                environment_sha256=environment_sha,
+                            )
+                        except FileNotFoundError:
+                            # Missing artifacts are recomputed in the current namespace.
+                            pass
+                    else:
+                        del resume_rows[sid]
         except (OSError, StrictJsonError, ValueError):
             return _fatal_outcome()
 
@@ -1744,7 +1835,7 @@ def run_muscriptor_corpus(
                 / ("full-mix.wav" if view == FULL_MIX_INPUT_VIEW_ID else "drums.wav")
             )
             prediction_target = prediction_path(
-                request.output_dir,
+                prediction_root,
                 simfile_id=simfile_id,
                 source_audio_sha256=state.source.source_audio_sha256,
                 backend_descriptor_sha256=backend_descriptor.sha256,
@@ -1853,6 +1944,14 @@ def run_muscriptor_corpus(
                     continue
                 if exists and request.resume:
                     prior_row = resume_rows.get(simfile_id) or {}
+                    if prepared is not None and "environment_sha256" not in header:
+                        _set_resume_rejection_failed(
+                            item,
+                            prior_row,
+                            "prediction_artifact_invalid",
+                            "prepared cache reuse requires a measured producer environment",
+                        )
+                        continue
                     if not _prior_source_matches(prior_row, state.source):
                         _set_resume_rejection_failed(
                             item,
@@ -2223,5 +2322,6 @@ __all__ = [
     "parse_muscriptor_corpus_run",
     "render_muscriptor_corpus_run",
     "run_muscriptor_corpus",
+    "seed_prepared_prediction",
     "write_muscriptor_corpus_run",
 ]

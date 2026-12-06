@@ -174,10 +174,27 @@ def test_prepared_run_scope_reports_recovery_and_prediction_identity(
             )
         )
 
+    environment = {
+        "python_version": "3.12.8",
+        "torch_version": "2.6.0",
+        "cuda_version": None,
+        "cudnn_version": None,
+        "device": "cpu",
+        "device_name": "x86_64",
+        "compute_capability": None,
+        "nvidia_driver_version": None,
+    }
+    monkeypatch.setattr(runner, "_measure_runtime_environment", lambda device: dict(environment))
+
+    def factory(**kwargs):
+        return Backend(descriptor)
+
+    monkeypatch.setattr(runner, "create_backend", factory)
+
     def run(expected_code, **options):
         outcome = run_muscriptor_corpus(
             replace(request, **options),
-            backend_factory=lambda **_: Backend(descriptor),
+            backend_factory=factory,
             perf_counter=count(0.0, 0.5).__next__,
         )
         assert outcome.exit_code == expected_code
@@ -187,10 +204,11 @@ def test_prepared_run_scope_reports_recovery_and_prediction_identity(
     run(2, include_simfile_ids=(30,))
     run(2, exclude_simfile_ids=(30,))
     assert not calls
+    partial_manifest = request.prepared_input_manifest_path.read_bytes()
     partial = run(1)
     assert partial.scoring_wall_seconds == 0.5
     snapshot = parse_muscriptor_corpus_run(partial.run_path.read_bytes())
-    assert "runtime_environment" not in snapshot and "environment_sha256" not in snapshot
+    assert snapshot["environment_sha256"] == sha256_hex(canonical_json_bytes(environment))
     assert snapshot["overall_status"] == "partial" and "completed_at" not in snapshot
     assert snapshot["include_simfile_ids"] == [10, 20]
     assert snapshot["prepared_input_manifest_sha256"] == sha256_hex(
@@ -236,6 +254,73 @@ def test_prepared_run_scope_reports_recovery_and_prediction_identity(
     assert new["wall_time_sec"] is not None
     assert calls == ["10/audio.wav", "20/audio.wav"]
 
+    # A fresh root can import an independently bound success. Copying a resumed
+    # legacy row would only prove where it was reused, not where it was inferred.
+    portable_root = tmp_path / "isolated-final"
+    env_sha = snapshot["environment_sha256"]
+    seeded = runner.seed_prepared_prediction(
+        repaired.run_path, 10, portable_root, environment_sha256=env_sha
+    )
+    assert seeded.relative_to(portable_root).as_posix() == cached["prediction_path"]
+    seeded_outcome = run(0, output_dir=portable_root, include_simfile_ids=(10,))
+    assert (
+        parse_muscriptor_corpus_run(seeded_outcome.run_path.read_bytes())["items"][0][
+            "execution_disposition"
+        ]
+        == "resumed"
+    )
+    legacy_root = tmp_path / "legacy"
+    legacy_run = legacy_root / "runs" / partial.run_id / "run.json"
+    legacy_run.parent.mkdir(parents=True)
+    flat = Path(ok["prediction_path"]).relative_to(Path("environments") / env_sha)
+    legacy_artifact = legacy_root / flat
+    legacy_artifact.parent.mkdir(parents=True)
+    legacy_artifact.write_bytes(seeded.read_bytes())
+    old_snapshot = {**snapshot, "items": [{**ok, "prediction_path": flat.as_posix()}, failed]}
+    legacy_run.write_bytes(runner.render_muscriptor_corpus_run(old_snapshot))
+    assert (
+        runner.seed_prepared_prediction(legacy_run, 10, portable_root, environment_sha256=env_sha)
+        == seeded
+    )
+    good_content = legacy_artifact.read_bytes()
+    legacy_artifact.write_bytes(b"corrupt prediction")
+    with pytest.raises(ValueError):
+        runner.seed_prepared_prediction(legacy_run, 10, portable_root, environment_sha256=env_sha)
+    assert seeded.read_bytes() == good_content
+    legacy_artifact.write_bytes(good_content)
+    # Normal same-run recovery can migrate its own strictly inferred row.
+    request.prepared_input_manifest_path.write_bytes(partial_manifest)
+    prior_reference = reference
+    reference = replace(reference, manifest_sha256=SHA_A)
+    monkeypatch.setattr(prepared, "REFERENCE_MANIFEST_SHA256", SHA_A)
+    resumed_legacy = run(1, output_dir=legacy_root)
+    migrated = parse_muscriptor_corpus_run(resumed_legacy.run_path.read_bytes())
+    assert migrated["items"][0]["execution_disposition"] == "resumed"
+    assert migrated["items"][0]["prediction_path"] == cached["prediction_path"]
+    assert calls == ["10/audio.wav", "20/audio.wav"]
+    reference = prior_reference
+    monkeypatch.setattr(prepared, "REFERENCE_MANIFEST_SHA256", SHA_C)
+    write_view((10, 20, 30))
+    old_snapshot["items"][0]["execution_disposition"] = "resumed"
+    legacy_run.write_bytes(runner.render_muscriptor_corpus_run(old_snapshot))
+    with pytest.raises(ValueError, match="provenance"):
+        runner.seed_prepared_prediction(legacy_run, 10, portable_root, environment_sha256=env_sha)
+
+    # Same model, bytes and config under a different measured environment must
+    # infer anew, even across run IDs and with an explicit verified seed.
+    environment["python_version"] = "3.12.9"
+    other_sha = sha256_hex(canonical_json_bytes(environment))
+    with pytest.raises(ValueError, match="environment"):
+        runner.seed_prepared_prediction(
+            partial.run_path, 10, portable_root, environment_sha256=other_sha
+        )
+    other = run(0, output_dir=portable_root, exclude_simfile_ids=(20, 30))
+    other_row = parse_muscriptor_corpus_run(other.run_path.read_bytes())["items"][0]
+    assert other_row["execution_disposition"] == "inferred"
+    assert Path(other_row["prediction_path"]).parts[:2] == ("environments", other_sha)
+    assert calls.pop() == "10/audio.wav"
+    environment["python_version"] = "3.12.8"
+
     # A changed input under the same lock cannot replace the existing prediction.
     prediction = request.output_dir / ok["prediction_path"]
     original_prediction = prediction.read_bytes()
@@ -254,27 +339,33 @@ def test_prepared_run_scope_reports_recovery_and_prediction_identity(
     assert changed_snapshot["items"][0]["prediction_path"] != ok["prediction_path"]
     assert calls == ["10/audio.wav", "20/audio.wav", "10/audio.wav"]
 
+    # An unmeasured custom adapter cannot consume measured predictions or claim
+    # a cache hit from an earlier unmeasured invocation.
+    unmeasured_request = replace(
+        request, output_dir=tmp_path / "unmeasured", include_simfile_ids=(10,)
+    )
+
+    def custom(**kwargs):
+        return Backend(descriptor)
+
+    first = run_muscriptor_corpus(unmeasured_request, backend_factory=custom)
+    assert first.exit_code == 0
+    attempted = run_muscriptor_corpus(unmeasured_request, backend_factory=custom)
+    assert attempted.exit_code == 1
+    unmeasured = parse_muscriptor_corpus_run(attempted.run_path.read_bytes())
+    assert "environment_sha256" not in unmeasured
+    assert "measured producer environment" in unmeasured["items"][0]["failure_detail"]
+
     # All-failed inputs can checkpoint the actual default backend's measured runtime
     # without loading its model. A changed runtime cannot resume this snapshot.
     write_view((10,), failure=10)
-    environment = {
-        "python_version": "3.12.8",
-        "torch_version": "2.6.0",
-        "cuda_version": None,
-        "cudnn_version": None,
-        "device": "cpu",
-        "device_name": "x86_64",
-        "compute_capability": None,
-        "nvidia_driver_version": None,
-    }
-    monkeypatch.setattr(runner, "_measure_runtime_environment", lambda device: dict(environment))
-    measured = run_muscriptor_corpus(request)
+    measured = run_muscriptor_corpus(request, backend_factory=factory)
     assert measured.run_path is not None
     original = measured.run_path.read_bytes()
     checkpoint = parse_muscriptor_corpus_run(original)
     assert checkpoint["runtime_environment"] == environment
     assert checkpoint["environment_sha256"] == sha256_hex(canonical_json_bytes(environment))
     environment["torch_version"] = "2.7.0"
-    drift = run_muscriptor_corpus(request)
+    drift = run_muscriptor_corpus(request, backend_factory=factory)
     assert drift.exit_code == 2 and drift.fatal_reason == "runtime_environment_mismatch"
     assert measured.run_path.read_bytes() == original

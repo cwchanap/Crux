@@ -6,6 +6,7 @@ import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 from typing import Literal
 
@@ -739,10 +740,29 @@ def _paired_durations(left: _RunEvidence, right: _RunEvidence, ids: set[str]) ->
     return durations
 
 
-def _decision_outcome(count: int, wins: int, delta: Decimal | None) -> str:
+def expansion_screen_outcome(
+    count: int,
+    wins: int,
+    left_counts: Mapping[str, int] | None,
+    right_counts: Mapping[str, int] | None,
+) -> str:
+    """Apply the fixed pilot screen to the defined songs and their pooled event counts."""
     if count < 24:
         return "inconclusive"
-    if delta is not None and delta >= Decimal("0.02") and wins * 100 >= count * 60:
+
+    def pooled_f1(counts: Mapping[str, int] | None) -> Fraction:
+        if counts is None:
+            raise ValueError("the defined-score set requires pooled event counts")
+        tp, fp, fn = (counts.get(key) for key in ("tp", "fp", "fn"))
+        if any(type(value) is not int or value < 0 for value in (tp, fp, fn)):
+            raise ValueError("pooled event counts must be nonnegative integers")
+        denominator = 2 * tp + fp + fn
+        if denominator == 0:
+            raise ValueError("pooled F1 is undefined on the defined-score set")
+        return Fraction(2 * tp, denominator)
+
+    improvement = pooled_f1(right_counts) - pooled_f1(left_counts)
+    if improvement >= Fraction(1, 50) and wins * 100 >= count * 60:
         return "pass"
     return "does_not_pass"
 
@@ -779,8 +799,11 @@ def _add_pilot_results(summary, request, left, right, pairable_ids, exclusion_id
     undefined = sorted(pairable_ids - defined, key=int)
     outcome = None
     if request.mode == "same-model":
-        outcome = _decision_outcome(
-            len(defined), wins, defined_primary["delta"]["f1"] if defined_primary else None
+        outcome = expansion_screen_outcome(
+            len(defined),
+            wins,
+            defined_primary[request.left_label] if defined_primary else None,
+            defined_primary[request.right_label] if defined_primary else None,
         )
     summary["identity"].update(
         scope_sha256=SCOPE_SHA256,
@@ -953,6 +976,7 @@ __all__ = [
     "ComparisonOutcome",
     "ComparisonRequest",
     "compare_oaf_muscriptor",
+    "expansion_screen_outcome",
     "_aggregate_rows",
     "_csv_decimal",
     "_markdown_metric",
