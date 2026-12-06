@@ -115,7 +115,8 @@ def evidence(tmp_path):
             "prepared_input_manifest_sha256": manifests[view],
             "inference_config_sha256": _digest(label),
             "snapshot_sha256": _digest(label),
-            "runtime_sha256": _digest(family),
+            "runtime_sha256": _digest(family) if family == "oaf" else None,
+            "environment_sha256": _digest(family) if family == "muscriptor" else None,
             "separator_lock_sha256": None if view == "full_mix" else _digest(view),
             "overall_status": "partial",
             "population": {
@@ -129,6 +130,9 @@ def evidence(tmp_path):
         }
     ids = sorted((str(i) for i in RANKED_SIMFILE_IDS[:-1]), key=int)
     defined, undefined_id = ids[:-1], ids[-1]
+    metric_fields = ("precision", "recall", "f1")
+    left_scores = dict.fromkeys(metric_fields, Decimal("0.5"))
+    right_scores = dict.fromkeys(metric_fields, Decimal("0.666667"))
     for left, right in PAIRS:
         pair = f"{left}_vs_{right}"
         directory = comparisons / pair
@@ -138,9 +142,14 @@ def evidence(tmp_path):
             "mode": "raw",
             "tolerance_ms": 50,
             "pairable_song_count": len(ids),
-            left: {"tp": len(ids), "fp": len(ids), "fn": len(ids)},
-            right: {"tp": 2 * len(defined), "fp": len(defined), "fn": len(defined)},
-            "delta": {"f1": Decimal("0.166667")},
+            left: {"tp": len(ids), "fp": len(ids), "fn": len(ids), **left_scores},
+            right: {
+                "tp": 2 * len(defined),
+                "fp": len(defined),
+                "fn": len(defined),
+                **right_scores,
+            },
+            "delta": dict.fromkeys(metric_fields, Decimal("0.166667")),
         }
         exclusions = {
             f"{left}_only_success": [],
@@ -182,7 +191,12 @@ def evidence(tmp_path):
                 "defined_primary": {
                     **row,
                     "pairable_song_count": len(defined),
-                    left: {"tp": len(defined), "fp": len(defined), "fn": len(defined)},
+                    left: {
+                        "tp": len(defined),
+                        "fp": len(defined),
+                        "fn": len(defined),
+                        **left_scores,
+                    },
                 },
             },
         }
@@ -343,6 +357,67 @@ def test_snapshot_bound_pipeline_timing(evidence):
         timings["oaf_spleeter"]["snapshot_sha256"] = "0" * 64
         _write(stage / "pipeline-metrics.json", timings)
         with pytest.raises(MlflowProjectionError, match="timing lineage"):
+            build_stem_pilot_projection(stage)
+
+
+def test_summary_requires_measured_muscriptor_environment(evidence):
+    comparisons, prepared = evidence
+    left, right = PAIRS[-1]
+    with staged_summary_snapshot(comparisons, prepared) as stage:
+        path = stage / f"{left}_vs_{right}__summary.json"
+        payload = strict_json_loads(path.read_bytes())
+        payload["models"][right].pop("environment_sha256")
+        _write(path, payload)
+        with pytest.raises(MlflowProjectionError, match="missing environment_sha256"):
+            build_stem_pilot_projection(stage)
+
+
+@pytest.mark.parametrize(
+    ("family", "key"),
+    [
+        ("oaf", "runtime_sha256"),
+        ("muscriptor", "environment_sha256"),
+        ("muscriptor", "model_lock_sha256"),
+    ],
+)
+def test_summary_requires_matching_runtime_and_model_lock_across_views(evidence, family, key):
+    comparisons, prepared = evidence
+    label = f"{family}_htdemucs"
+    with staged_summary_snapshot(comparisons, prepared) as stage:
+        for path in stage.glob("*__summary.json"):
+            payload = strict_json_loads(path.read_bytes())
+            if label in payload["models"]:
+                payload["models"][label][key] = _digest("changed identity")
+                _write(path, payload)
+        with pytest.raises(
+            MlflowProjectionError, match=f"inconsistent {family} runtime or model lock across views"
+        ):
+            build_stem_pilot_projection(stage)
+
+
+@pytest.mark.parametrize(
+    ("section", "side", "field"),
+    [
+        ("primary", "left", "precision"),
+        ("supporting_raw", "right", "recall"),
+        ("aligned_diagnostics", "delta", "f1"),
+        ("defined_primary", "left", "f1"),
+    ],
+)
+def test_summary_rejects_wrong_pooled_metrics(evidence, section, side, field):
+    comparisons, prepared = evidence
+    left, right = PAIRS[0]
+    with staged_summary_snapshot(comparisons, prepared) as stage:
+        path = stage / f"{left}_vs_{right}__summary.json"
+        payload = strict_json_loads(path.read_bytes())
+        row = payload["decision"][section] if section == "defined_primary" else payload[section]
+        if isinstance(row, list):
+            row = row[0]
+        row[{"left": left, "right": right, "delta": "delta"}[side]][field] = Decimal("0.9")
+        _write(path, payload)
+        with pytest.raises(
+            MlflowProjectionError, match=rf"pooled .* {field} disagrees with event counts"
+        ):
             build_stem_pilot_projection(stage)
 
 

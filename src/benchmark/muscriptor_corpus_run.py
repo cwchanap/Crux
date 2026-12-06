@@ -1634,10 +1634,14 @@ def run_muscriptor_corpus(
         ):
             legacy_id = build_run_id(**run_identity)
             legacy_path = request.output_dir / "runs" / legacy_id / "run.json"
-            if legacy_path.exists():
+            try:
                 prior = parse_muscriptor_corpus_run(
                     read_regular_file_no_follow(legacy_path), expected_run_id=legacy_id
                 )
+            except (OSError, StrictJsonError):
+                # The environment-specific run has its own checkpoint identity.
+                pass
+            else:
                 if prior.get("environment_sha256") == environment_sha:
                     run_id = legacy_id
     except (
@@ -1730,6 +1734,14 @@ def run_muscriptor_corpus(
                         except FileNotFoundError:
                             # Missing artifacts are recomputed in the current namespace.
                             pass
+                        # Keep the attributable digest under the scoped path if the
+                        # next checkpoint is interrupted before this song is visited.
+                        resume_rows[sid] = {
+                            **row,
+                            "prediction_path": (
+                                Path("environments") / environment_sha / recorded_path
+                            ).as_posix(),
+                        }
                     else:
                         del resume_rows[sid]
         except (OSError, StrictJsonError, ValueError):

@@ -714,7 +714,7 @@ def _pilot_ids(path: Path, left: _RunEvidence, right: _RunEvidence, mode: str) -
             _fail("pilot reference/timing digest differs from the fixed anchors")
         if run.identity.backend_id not in {OAF_TF215_BACKEND_ID, MUSCRIPTOR_BACKEND_ID}:
             _fail("pilot requires the TF2.15 OaF or locked MuScriptor backend")
-        if mode == "same-model" and run.identity.backend_id == MUSCRIPTOR_BACKEND_ID:
+        if run.identity.backend_id == MUSCRIPTOR_BACKEND_ID:
             _hash(run.identity.environment_sha256, "environment_sha256")
         if run.identity.input_view_id not in BENCHMARK_INPUT_VIEW_IDS:
             _fail("pilot input view is unsupported")
@@ -726,8 +726,9 @@ def _pilot_ids(path: Path, left: _RunEvidence, right: _RunEvidence, mode: str) -
         )
         if config_sha(run.identity.inference_config) != run.snapshot.get("inference_config_sha256"):
             _fail("pilot inference config digest mismatch")
+        # The report reader already checks raw and aligned coverage per tolerance.
         if {a.tolerance_ms for a in run.reports.aggregates} != set(PILOT_TOLERANCES_MS):
-            _fail("pilot requires raw and aligned scores at 30, 50, and 100 ms")
+            _fail("pilot requires scores at 30, 50, and 100 ms")
     if mode == "same-model" and (
         left.identity.input_view_id != FULL_MIX_INPUT_VIEW_ID
         or right.identity.input_view_id == FULL_MIX_INPUT_VIEW_ID

@@ -1156,6 +1156,15 @@ def test_same_input_tf215_and_muscriptor_require_identical_bytes(pilot_request):
     assert summary["models"]["muscriptor"]["environment_sha256"] == source["environment_sha256"]
     assert summary["models"]["control"]["backend_id"] == OAF_TF215_BACKEND_ID
     assert summary["primary"]["pairable_song_count"] == 27
+    unmeasured = {
+        key: value
+        for key, value in source.items()
+        if key not in {"runtime_environment", "environment_sha256"}
+    }
+    path.write_bytes(render_muscriptor_corpus_run(unmeasured))
+    with pytest.raises(ComparisonIntegrityError, match="environment_sha256"):
+        compare_oaf_muscriptor(request)
+
     incomplete = {k: v for k, v in config.items() if k != "beam_size"}
     path.write_bytes(
         render_muscriptor_corpus_run(
@@ -1190,6 +1199,19 @@ def test_pilot_rejects_raw_f1_inconsistent_with_event_counts(pilot_request):
     row["f1"] = "0.6"
     _write_csv(path, _SONG_FIELDS, rows)
     with pytest.raises(ComparisonIntegrityError, match="song F1 disagrees with event counts"):
+        compare_oaf_muscriptor(pilot_request)
+
+
+def test_pilot_rejects_missing_aggregate_mode(pilot_request):
+    path = pilot_request.right_run_path.parent / "reports" / "summary.json"
+    summary = strict_json_loads(path.read_bytes())
+    summary["aggregates"] = [
+        row
+        for row in summary["aggregates"]
+        if (row["mode"], row["tolerance_ms"]) != ("aligned", 30)
+    ]
+    path.write_bytes(canonical_json_bytes(summary))
+    with pytest.raises(ComparisonIntegrityError, match="summary aggregate mode grid is incomplete"):
         compare_oaf_muscriptor(pilot_request)
 
 
