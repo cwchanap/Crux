@@ -127,6 +127,7 @@ from src.benchmark.separators import (
 from src.benchmark.taxonomy import DTX_LANE_MAP_VERSION, TAXONOMY_VERSION
 
 SEPARATION_RUN_SCHEMA = "crux.oaf-separation-run/v1"
+_DERIVED_PREDICTION_IDENTITY = "separator-lock-bound-v1"
 
 SEPARATION_FAILURE_TO_COHORT_REASON = {
     "separation_failed": "inference_failed",
@@ -460,6 +461,10 @@ def _validate_snapshot(snapshot: dict[str, JsonValue]) -> dict[str, JsonValue]:
             "crux_commit",
         )
     }
+    if "derived_prediction_identity" in snapshot:
+        if snapshot["derived_prediction_identity"] != _DERIVED_PREDICTION_IDENTITY:
+            raise SeparationRunError("derived_prediction_identity is invalid")
+        expected_identity["derived_prediction_identity"] = _DERIVED_PREDICTION_IDENTITY
     if dict(identity) != expected_identity:
         raise SeparationRunError("run_identity does not match snapshot header")
     expected_run_id = (
@@ -856,6 +861,7 @@ def _identity_payload(
 ) -> dict[str, object]:
     return {
         "schema": SEPARATION_RUN_SCHEMA,
+        "derived_prediction_identity": _DERIVED_PREDICTION_IDENTITY,
         "reviewed_subset_manifest_sha256": subset.manifest_sha256,
         "reference_manifest_sha256": reference.manifest_sha256,
         "reference_timing_manifest_sha256": timing.manifest_sha256,
@@ -892,6 +898,7 @@ def _build_snapshot(
     identity = _identity_payload(request, reference, timing, subset, parent, spleeter, htdemucs)
     return {
         "schema": SEPARATION_RUN_SCHEMA,
+        "derived_prediction_identity": _DERIVED_PREDICTION_IDENTITY,
         "run_id": run_id,
         "run_identity": identity,
         "reviewed_subset_manifest_sha256": subset.manifest_sha256,
@@ -1589,6 +1596,8 @@ def _execute_derived_view(
             view["stem"] = _stem_evidence(stem, request.cache_dir)
             runtime_evidence["separator_cache_hit"] = stem.cache_hit
     except SeparatorExecutionError as error:
+        if error.code == "separator_model_root_invalid":
+            raise
         elapsed = max(0.0, perf_counter() - separator_started)
         runtime_evidence.update(
             {
@@ -2232,7 +2241,21 @@ def run_oaf_separation_pilot(
             quarantined_count=control.quarantined_count,
             failure_code=None,
         )
-    except (OSError, RuntimeError, StrictJsonError, SeparationRunError, TypeError, ValueError):
+    except (
+        OSError,
+        RuntimeError,
+        StrictJsonError,
+        SeparationRunError,
+        TypeError,
+        ValueError,
+    ) as error:
+        if (
+            isinstance(error, SeparatorExecutionError)
+            and getattr(error, "code", None) == "separator_model_root_invalid"
+        ):
+            if snapshot is not None and run_path is not None:
+                _persist_restored_failed_snapshot(run_path, snapshot, derived_view_preimages)
+            return _fatal_outcome("separator_model_root_invalid")
         if separator_invocation_attempted[0] and not postflight_finished:
             cleanup_failure_code: str | None = None
             try:

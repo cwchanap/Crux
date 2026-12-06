@@ -21,6 +21,7 @@ from src.benchmark.backend_identity import (
 )
 from src.benchmark.backends import CanonicalAudio
 from src.benchmark.corpus_cache import (
+    CacheBodyReadError,
     CacheIndexStore,
     ResolvedSourceAudio,
     resolve_source_audio,
@@ -340,7 +341,9 @@ def _prepare_row(record, source_row, cache_dir, index, root, view, runtime, chec
             source_audio_content_hash=source_row["source_audio_content_hash"],
         )
         source_key = _source_key(source, cache_dir)
-    except (OSError, RuntimeError, ValueError) as error:
+    except (CacheBodyReadError, OSError):
+        raise
+    except (RuntimeError, ValueError) as error:
         if record["disposition"] == "ready":
             raise ValueError("completed prepared input lost its verified source") from error
         record.update(disposition="failed", failure_code="source_audio_unavailable")
@@ -365,7 +368,7 @@ def _prepare_row(record, source_row, cache_dir, index, root, view, runtime, chec
 
 
 def _render_input(record, source, source_key, root, cache_dir, view, runtime, checkpoint):
-    stem = None
+    stem_content = None
     if runtime is not None:
         try:
             stem, elapsed = _separate(source, runtime, cache_dir)
@@ -375,6 +378,8 @@ def _render_input(record, source, source_key, root, cache_dir, view, runtime, ch
                 "separator_runtime_unattested",
                 "separator_staging_failed",
                 "separator_start_failed",
+                "source_audio_digest_mismatch",
+                "source_audio_read_failed",
                 "stem_cache_unavailable",
                 "stem_publish_conflict",
                 "stem_publish_failed",
@@ -382,6 +387,9 @@ def _render_input(record, source, source_key, root, cache_dir, view, runtime, ch
                 raise
             record.update(disposition="failed", failure_code=error.detail_code)
             return
+        stem_content = read_regular_file_no_follow(stem.path)
+        if sha256_hex(stem_content) != stem.sha256:
+            raise ValueError("retained native stem differs from verified separation")
         if record["disposition"] == "separated" and record["stem_sha256"] != stem.sha256:
             raise ValueError("resumed native stem differs from recorded separation")
         if record["disposition"] == "pending":
@@ -389,7 +397,7 @@ def _render_input(record, source, source_key, root, cache_dir, view, runtime, ch
                 disposition="separated",
                 cold_separation_seconds=None if stem.cache_hit else elapsed,
                 cache_hit=stem.cache_hit,
-                stem_bytes=stem.path.stat().st_size,
+                stem_bytes=len(stem_content),
                 stem_sha256=stem.sha256,
                 qc=asdict(stem.qc),
             )
@@ -405,8 +413,8 @@ def _render_input(record, source, source_key, root, cache_dir, view, runtime, ch
         try:
             audio = (
                 materialize_full_mix_audio(source, path, **kwargs)
-                if stem is None
-                else materialize_derived_audio(source, stem.path, path, **kwargs)
+                if stem_content is None
+                else materialize_derived_audio(source, stem_content, path, **kwargs)
             )
         except (ValueError, OSError, RuntimeError) as error:
             # ENOSPC and other storage failures are recoverable stage failures.

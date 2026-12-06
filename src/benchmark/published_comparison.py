@@ -18,12 +18,14 @@ from src.benchmark.reports import (
     PublishedClassRow,
     PublishedCohortReports,
     PublishedSongRow,
+    song_f1_from_counts,
 )
 
 _MODES = {"raw": 0, "aligned": 1}
 _SIX_PLACES = Decimal("0.000001")
 COMPARISON_SCHEMA = "crux.oaf-muscriptor-comparison/v1"
 COMPARISON_TITLE = "OaF/MuScriptor Published Report Comparison"
+SONG_EVENT_COUNT_FIELDS = {"tp": "true_positives", "fp": "false_positives", "fn": "false_negatives"}
 
 
 class ComparisonIntegrityError(ValueError):
@@ -269,6 +271,7 @@ def paired_song_rows(
     *,
     left_label: str = "oaf",
     right_label: str = "muscriptor",
+    include_event_counts: bool = False,
 ) -> list[dict[str, str]]:
     """Join per-song score rows and render deterministic metric deltas."""
     left_label = _label(left_label, "left_label")
@@ -286,6 +289,16 @@ def paired_song_rows(
     rows: list[dict[str, str]] = []
     for key in sorted(left_keys, key=_song_key_sort_key):
         left_row, right_row = left[key], right[key]
+        event_counts = {}
+        if include_event_counts:
+            for label, row in ((left_label, left_row), (right_label, right_row)):
+                counts = [_row_value(row, field) for field in SONG_EVENT_COUNT_FIELDS.values()]
+                if _row_value(row, "f1") != song_f1_from_counts(*counts):
+                    _fail(f"song F1 disagrees with event counts for {label} key={key}")
+                event_counts.update(
+                    (f"{label}_{field}", str(count))
+                    for field, count in zip(SONG_EVENT_COUNT_FIELDS, counts, strict=True)
+                )
         rows.append(
             {
                 "simfile_id": key[0],
@@ -308,6 +321,7 @@ def paired_song_rows(
                 "delta_f1": csv_decimal(
                     metric_delta(_row_value(left_row, "f1"), _row_value(right_row, "f1"))
                 ),
+                **event_counts,
             }
         )
     return rows
@@ -753,6 +767,7 @@ def write_comparison_artifacts(
     title: str = COMPARISON_TITLE,
     left_label: str = "oaf",
     right_label: str = "muscriptor",
+    include_song_event_counts: bool = False,
 ) -> None:
     """Persist the established deterministic comparison artifact names."""
     left_label = _label(left_label, "left_label")
@@ -771,6 +786,12 @@ def write_comparison_artifacts(
         f"{right_label}_f1",
         "delta_f1",
     )
+    if include_song_event_counts:
+        song_fields += tuple(
+            f"{label}_{field}"
+            for label in (left_label, right_label)
+            for field in SONG_EVENT_COUNT_FIELDS
+        )
     class_fields = (
         "simfile_id",
         "tolerance_ms",

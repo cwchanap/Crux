@@ -487,6 +487,7 @@ def build_run_id(
     input_view_id: str = MUSCRIPTOR_FULL_MIX_INPUT_VIEW_ID,
     adapter_revision: str = MUSCRIPTOR_ADAPTER_REVISION,
     prepared_input_manifest_sha256: str | None = None,
+    environment_sha256: str | None = None,
 ) -> str:
     """Derive a deterministic run identity from every frozen execution input."""
     include, exclude = _normalize_scope(include_simfile_ids, exclude_simfile_ids)
@@ -526,6 +527,8 @@ def build_run_id(
         values["prepared_input_manifest_sha256"] = _require_hash(
             prepared_input_manifest_sha256, "prepared_input_manifest_sha256"
         )
+    if environment_sha256 is not None:
+        values["environment_sha256"] = _require_hash(environment_sha256, "environment_sha256")
     if crux_commit is not None:
         values["crux_commit"] = _require_commit(crux_commit)
     return "muscriptor-" + sha256_hex(canonical_json_bytes(values))[:16]
@@ -1597,22 +1600,46 @@ def run_muscriptor_corpus(
             separator_lock_sha256=prepared.separator_lock_sha256 if prepared else None,
         )
         config_sha = inference_config_sha256(inference_payload)
-        run_id = build_run_id(
-            reference_manifest.manifest_sha256,
-            timing_manifest.manifest_sha256,
-            descriptor.sha256,
-            model_lock_sha,
-            lock.checkpoint_revision,
-            lock.checkpoint_sha256,
-            config_sha,
-            include_ids,
-            exclude_ids,
+        environment = None
+        environment_sha = None
+        if prepared is not None and backend_factory is create_backend:
+            try:
+                environment = _measure_runtime_environment(lock.device)
+            except (ImportError, OSError, RuntimeError, ValueError, AssertionError) as error:
+                return _fatal_outcome(
+                    fatal_reason=f"runtime_environment_failed: {_bounded_error(error)}"
+                )
+            environment_sha = sha256_hex(canonical_json_bytes(environment))
+        run_identity = dict(
+            reference_manifest_sha256=reference_manifest.manifest_sha256,
+            reference_timing_manifest_sha256=timing_manifest.manifest_sha256,
+            backend_descriptor_sha256=descriptor.sha256,
+            model_lock_sha256=model_lock_sha,
+            checkpoint_revision=lock.checkpoint_revision,
+            checkpoint_sha256=lock.checkpoint_sha256,
+            inference_config_sha256=config_sha,
+            include_simfile_ids=include_ids,
+            exclude_simfile_ids=exclude_ids,
             reference_manifest_version=reference_manifest.corpus_version,
             reference_timing_version=timing_manifest.corpus_version,
             crux_commit=request.crux_commit,
             input_view_id=view,
             prepared_input_manifest_sha256=prepared.sha256 if prepared else None,
         )
+        run_id = build_run_id(**run_identity, environment_sha256=environment_sha)
+        if (
+            environment_sha is not None
+            and request.resume
+            and not (request.output_dir / "runs" / run_id / "run.json").exists()
+        ):
+            legacy_id = build_run_id(**run_identity)
+            legacy_path = request.output_dir / "runs" / legacy_id / "run.json"
+            if legacy_path.exists():
+                prior = parse_muscriptor_corpus_run(
+                    read_regular_file_no_follow(legacy_path), expected_run_id=legacy_id
+                )
+                if prior.get("environment_sha256") == environment_sha:
+                    run_id = legacy_id
     except (
         OSError,
         RuntimeError,
@@ -1651,22 +1678,14 @@ def run_muscriptor_corpus(
     )
 
     prediction_root = request.output_dir
-    environment_sha: str | None = None
     if prepared is not None:
         # Custom adapters without measured provenance can score fresh outputs,
         # but must never contribute a cache hit to a measured production run.
         prediction_root = run_dir / "unmeasured"
         header["prepared_input_manifest_sha256"] = prepared.sha256
         header["include_simfile_ids"] = list(include_ids)
-        if backend_factory is create_backend:
-            try:
-                environment = _measure_runtime_environment(lock.device)
-            except (ImportError, OSError, RuntimeError, ValueError, AssertionError) as error:
-                return _fatal_outcome(
-                    fatal_reason=f"runtime_environment_failed: {_bounded_error(error)}"
-                )
+        if environment_sha is not None:
             header["runtime_environment"] = environment
-            environment_sha = sha256_hex(canonical_json_bytes(environment))
             header["environment_sha256"] = environment_sha
             prediction_root = request.output_dir / "environments" / environment_sha
 
@@ -2209,7 +2228,9 @@ def run_muscriptor_corpus(
         (state.snapshot for state in states),
         eligible_audio_durations=tuple(
             state.source.duration_sec if state.source is not None else None
-            for state in eligible_states
+            for state in states
+            if state.loaded.view.eligibility_status == "eligible"
+            and state.snapshot.get("execution_disposition") != "skipped"
         ),
     )
     peak_process_rss = _process_peak_rss_bytes()

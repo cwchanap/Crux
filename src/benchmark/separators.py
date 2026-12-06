@@ -14,11 +14,12 @@ import sys
 import tempfile
 import weakref
 from collections.abc import Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
 from io import BytesIO
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from types import MappingProxyType
+from typing import BinaryIO
 
 import numpy as np
 import soundfile
@@ -299,6 +300,9 @@ class SeparatorEnvironmentManifest:
     interpreter_sha256: str
     distributions: tuple[SeparatorEnvironmentDistribution, ...]
     sha256: str
+    library_roots: tuple[tuple[str, Path], ...] = dataclass_field(
+        default=(), compare=False, repr=False
+    )
 
     def __post_init__(self) -> None:
         _validate_environment_manifest(self)
@@ -561,7 +565,7 @@ def _run_separator_environment_probe(
     probe_path = Path(__file__).with_name("separator_environment_probe.py")
     try:
         result = subprocess.run(
-            [os.fspath(interpreter), "-I", os.fspath(probe_path)],
+            [os.fspath(interpreter), "-I", os.fspath(probe_path), "--with-library-roots"],
             check=False,
             capture_output=True,
             env=_isolated_python_environment(),
@@ -578,8 +582,27 @@ def _run_separator_environment_probe(
             "separator environment probe did not complete cleanly",
         )
     try:
-        return _parse_separator_environment_manifest(result.stdout)
-    except (SeparatorLockError, TypeError, ValueError) as error:
+        payload = strict_json_loads(result.stdout)
+        roots = payload["library_roots"]
+        if (
+            set(payload) != {"manifest", "library_roots"}
+            or canonical_json_bytes(payload, trailing_newline=True) != result.stdout
+            or not isinstance(roots, dict)
+            or "purelib" not in roots
+            or set(roots) - {"purelib", "platlib"}
+            or any(
+                not Path(value).is_absolute() or Path(value).as_posix() != value
+                for value in roots.values()
+            )
+        ):
+            raise SeparatorLockError("invalid probed library roots")
+        manifest = _parse_separator_environment_manifest(
+            canonical_json_bytes(payload["manifest"], trailing_newline=True)
+        )
+        return replace(
+            manifest, library_roots=tuple((tag, Path(value)) for tag, value in roots.items())
+        )
+    except (KeyError, TypeError, ValueError) as error:
         raise SeparatorExecutionError(
             "separator_environment_probe_failed",
             "separator environment probe output is not canonical",
@@ -1283,7 +1306,9 @@ def freeze_separator_runtime(
         attested.close()
 
 
-def revalidate_separator_model_root(runtime: AttestedSeparatorRuntime) -> None:
+def revalidate_separator_model_root(
+    runtime: AttestedSeparatorRuntime, *, copy_to: Path | None = None
+) -> None:
     """Re-inventory an attested model root without reading or writing evidence."""
     _require_attested_runtime(runtime)
     if not isinstance(runtime.model_root_fd, int):
@@ -1301,6 +1326,7 @@ def revalidate_separator_model_root(runtime: AttestedSeparatorRuntime) -> None:
             runtime.model_root,
             expected_files,
             root_fd=runtime.model_root_fd,
+            copy_to=copy_to,
         )
     except SeparatorExecutionError:
         raise
@@ -1330,6 +1356,7 @@ def _inventory_model_root_bound(
     expected_files: tuple[str, ...],
     *,
     root_fd: int | None = None,
+    copy_to: Path | None = None,
 ) -> tuple[tuple[SeparatorModelFile, ...], int]:
     """Inventory a root while optionally retaining its bound directory fd."""
     no_follow, directory_flag, close_on_exec = _model_root_descriptor_flags()
@@ -1399,13 +1426,21 @@ def _inventory_model_root_bound(
                 elif stat.S_ISREG(entry_metadata.st_mode):
                     file_fd = os.open(
                         entry_name,
-                        os.O_RDONLY | no_follow | close_on_exec,
+                        os.O_RDONLY | os.O_NONBLOCK | no_follow | close_on_exec,
                         dir_fd=directory_fd,
                     )
                     try:
                         opened_file_metadata = os.fstat(file_fd)
                         _require_same_model_identity(entry_metadata, opened_file_metadata)
-                        _, digest = _hash_model_file_descriptor(file_fd, opened_file_metadata)
+                        if copy_to is None:
+                            _, digest = _hash_model_file_descriptor(file_fd, opened_file_metadata)
+                        else:
+                            destination = copy_to / relative_name
+                            destination.parent.mkdir(parents=True, exist_ok=True)
+                            with destination.open("xb") as target:
+                                _, digest = _hash_model_file_descriptor(
+                                    file_fd, opened_file_metadata, copy_to=target
+                                )
                         _require_same_model_identity(
                             opened_file_metadata,
                             os.stat(
@@ -1536,6 +1571,8 @@ def _require_same_model_state(
 def _hash_model_file_descriptor(
     descriptor: int,
     opened_metadata: os.stat_result,
+    *,
+    copy_to: BinaryIO | None = None,
 ) -> tuple[int, str]:
     if not stat.S_ISREG(opened_metadata.st_mode):
         raise OSError("model file is not an ordinary file")
@@ -1547,6 +1584,8 @@ def _hash_model_file_descriptor(
             break
         digest.update(content)
         byte_length += len(content)
+        if copy_to is not None:
+            copy_to.write(content)
     after_metadata = os.fstat(descriptor)
     _require_same_model_state(opened_metadata, after_metadata)
     if byte_length != after_metadata.st_size:
@@ -1638,25 +1677,25 @@ def _build_attested_separator_runtime(
         launch_path = _model_root_launch_path(runtime_descriptor)
         cuda_library_dirs: tuple[Path, ...] = ()
         if lock.separator_id == SPLEETER_SEPARATOR_ID:
-            python_minor = ".".join(environment.python_version.split(".")[:2])
-            site_packages = (
-                interpreter.parent.parent / "lib" / f"python{python_minor}" / "site-packages"
-            )
+            library_roots = dict(environment.library_roots)
             # The GPU lock inventories the CUDA 11 wheels used by TensorFlow 2.12.
             # Keep their search path confined to this separator's subprocess.
-            cuda_library_dirs = tuple(
-                sorted(
-                    {
-                        site_packages / Path(file.path).parent
-                        for dist in environment.distributions
-                        if dist.name.startswith("nvidia-") and dist.name.endswith("-cu11")
-                        for file in dist.files
-                        if file.root == "purelib"
-                        and file.path.startswith("nvidia/")
-                        and "/lib/" in file.path
-                        and ".so" in Path(file.path).name
-                    }
+            declared_libraries = {
+                (file.root, Path(file.path).parent)
+                for dist in environment.distributions
+                if dist.name.startswith("nvidia-") and dist.name.endswith("-cu11")
+                for file in dist.files
+                if file.root in ("purelib", "platlib")
+                and file.path.startswith("nvidia/")
+                and "/lib/" in file.path
+                and ".so" in Path(file.path).name
+            }
+            if any(root not in library_roots for root, _ in declared_libraries):
+                raise SeparatorExecutionError(
+                    "separator_environment_probe_failed", "attested CUDA library root is missing"
                 )
+            cuda_library_dirs = tuple(
+                sorted(library_roots[root] / path for root, path in declared_libraries)
             )
         runtime = AttestedSeparatorRuntime(
             interpreter=interpreter,
@@ -1789,11 +1828,19 @@ def _run_separator_drums(
 
     try:
         source_bytes = read_regular_file_no_follow(source_audio_path)
+    except FileNotFoundError as error:
+        raise SeparatorExecutionError(
+            "source_audio_unavailable", "source WAV is missing"
+        ) from error
     except (OSError, TypeError) as error:
         raise SeparatorExecutionError(
-            "source_audio_unavailable",
+            "source_audio_read_failed",
             "source WAV could not be read",
         ) from error
+    if sha256_hex(source_bytes) != source_audio_sha256:
+        raise SeparatorExecutionError(
+            "source_audio_digest_mismatch", "source WAV differs from its verified digest"
+        )
 
     cache_root.mkdir(parents=True, exist_ok=True)
     try:
@@ -1803,29 +1850,27 @@ def _run_separator_drums(
             output_dir = workdir / "output"
             input_path.write_bytes(source_bytes)
             output_dir.mkdir()
+            # The child reads a private copy of the exact bytes hashed at launch.
+            model_copy = workdir / "models"
+            revalidate_separator_model_root(runtime, copy_to=model_copy)
             argv = _render_separator_argv(
                 runtime,
                 input_path=input_path,
                 output_dir=output_dir,
+                model_root=model_copy,
             )
-            pass_fds = (runtime.model_root_fd,) if isinstance(runtime.model_root_fd, int) else ()
-            # The descriptor pins the directory, but weights inside it can change.
-            # Verify the inference interval before any result enters the shared cache.
-            revalidate_separator_model_root(runtime)
+            environment = dict(runtime.launch_environment)
+            if separator_id == SPLEETER_SEPARATOR_ID:
+                environment["MODEL_PATH"] = os.fspath(model_copy)
             try:
-                _run_separator_process(
-                    argv,
-                    cwd=workdir,
-                    env=runtime.launch_environment,
-                    pass_fds=pass_fds,
-                    model_root_cwd_fd=(
-                        runtime.model_root_fd
-                        if runtime.model_root_launch_path == Path(".")
-                        else None
-                    ),
-                )
+                _run_separator_process(argv, cwd=workdir, env=environment)
             finally:
-                revalidate_separator_model_root(runtime)
+                cancelling = isinstance(sys.exc_info()[1], (KeyboardInterrupt, SystemExit))
+                try:
+                    revalidate_separator_model_root(runtime)
+                except SeparatorExecutionError:
+                    if not cancelling:
+                        raise
             output_path = output_dir / lock.expected_drum_stem_relative_path
             try:
                 stem_bytes = read_regular_file_no_follow(output_path)
@@ -1938,9 +1983,10 @@ def _render_separator_argv(
     *,
     input_path: Path,
     output_dir: Path,
+    model_root: Path | None = None,
 ) -> list[str]:
     _require_attested_runtime(runtime)
-    model_root = runtime.model_root_launch_path or runtime.model_root
+    model_root = model_root or runtime.model_root_launch_path or runtime.model_root
     replacements = {
         "{input_wav}": os.fspath(input_path),
         "{output_dir}": os.fspath(output_dir),
@@ -1958,8 +2004,6 @@ def _run_separator_process(
     *,
     cwd: Path,
     env: Mapping[str, str],
-    pass_fds: tuple[int, ...] = (),
-    model_root_cwd_fd: int | None = None,
 ) -> None:
     popen_options: dict[str, object] = {
         "cwd": cwd,
@@ -1969,10 +2013,7 @@ def _run_separator_process(
         "stderr": subprocess.PIPE,
         "shell": False,
         "start_new_session": True,
-        "pass_fds": pass_fds,
     }
-    if model_root_cwd_fd is not None:
-        popen_options["preexec_fn"] = lambda: os.fchdir(model_root_cwd_fd)
     try:
         process = subprocess.Popen(argv, **popen_options)
     except OSError as error:
@@ -1983,6 +2024,9 @@ def _run_separator_process(
 
     try:
         process.communicate(timeout=SEPARATOR_TIMEOUT_SECONDS)
+    except (KeyboardInterrupt, SystemExit):
+        _stop_separator_process_group(process)
+        raise
     except subprocess.TimeoutExpired as error:
         _stop_separator_process_group(process)
         raise SeparatorExecutionError(

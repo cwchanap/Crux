@@ -1147,6 +1147,39 @@ def test_environment_probe_uses_isolated_interpreter_and_sanitized_environment(
         for key in ("PYTHONPATH", "PYTHONHOME", "PYTHONUSERBASE", "PYTHONNOUSERSITE")
     )
     assert manifest.package_name == "spleeter"
+    assert (
+        dict(manifest.library_roots)["purelib"].parent.parent == interpreter.parent.parent / "lib"
+    )
+
+
+def test_spleeter_uses_attested_cuda_library_root(tmp_path, monkeypatch):
+    monkeypatch.delenv("LD_LIBRARY_PATH", raising=False)
+    model_root, files = _synthetic_model_root(tmp_path, SPLEETER_SEPARATOR_ID)
+    lock = replace(load_separator_lock(_lock_path(SPLEETER_SEPARATOR_ID)), model_files=files)
+    environment = load_separator_environment_manifest(_lock_path(SPLEETER_SEPARATOR_ID), lock)
+    relative = "nvidia/cudnn/lib/libcudnn.so.8"
+    cuda = separators.SeparatorEnvironmentDistribution(
+        "nvidia-cudnn-cu11",
+        "8.6.0",
+        (separators.SeparatorEnvironmentFile("purelib", relative, 1, "a" * 64),),
+    )
+    root = tmp_path / "actual-library-root"
+    environment = replace(
+        environment,
+        distributions=tuple(sorted((*environment.distributions, cuda), key=lambda d: d.name)),
+        library_roots=(("purelib", root),),
+    )
+    runtime = separators._build_attested_separator_runtime(
+        interpreter=tmp_path / "bin" / "python",
+        lock=lock,
+        model_root=model_root,
+        model_files=files,
+        environment=environment,
+    )
+    try:
+        assert runtime.launch_environment["LD_LIBRARY_PATH"] == str(root / Path(relative).parent)
+    finally:
+        runtime.close()
 
 
 def test_demucs_launch_environment_removes_model_cache_and_endpoint_keys(
@@ -1196,9 +1229,13 @@ def test_separator_passes_runtime_launch_environment_to_popen(
         runtime=runtime,
     )
 
-    assert fake.kwargs["env"] == runtime.launch_environment
+    environment = fake.kwargs["env"]
+    expected_environment = {
+        **runtime.launch_environment,
+        "MODEL_PATH": str(Path(fake.kwargs["cwd"]) / "models"),
+    }
+    assert environment == expected_environment
     assert fake.argv[1] == "-I"
-    assert fake.kwargs["pass_fds"] == (runtime.model_root_fd,)  # type: ignore[attr-defined]
     assert all(
         key not in fake.kwargs["env"]
         for key in ("PYTHONPATH", "PYTHONHOME", "PYTHONUSERBASE", "PYTHONNOUSERSITE")
@@ -1227,13 +1264,25 @@ def test_separator_launch_stays_bound_to_attested_model_root_after_alias_swap(
     model_root.rename(verified)
     replacement.rename(model_root)
 
-    fake = _FakePopen(
-        write_output=lambda workdir: _write_stem(
+    observed = {}
+
+    def render(workdir):
+        copied = Path(fake.kwargs["env"]["MODEL_PATH"])
+        observed["path"] = copied
+        weights = verified / "4stems" / "model.meta"
+        weight_bytes = weights.read_bytes()
+        weights.write_bytes(b"transient model drift")
+        try:
+            observed["weights"] = (copied / "4stems" / "model.meta").read_bytes()
+        finally:
+            weights.write_bytes(weight_bytes)
+        _write_stem(
             workdir,
             separator_id=SPLEETER_SEPARATOR_ID,
             samples=np.full((44100, 1), 0.25, dtype=np.float32),
         )
-    )
+
+    fake = _FakePopen(write_output=render)
     _install_fake_popen(monkeypatch, fake)
     try:
         _run_separator(
@@ -1242,26 +1291,11 @@ def test_separator_launch_stays_bound_to_attested_model_root_after_alias_swap(
             cache_root=tmp_path / "cache",
             runtime=runtime,
         )
-        bound_root = Path(fake.kwargs["env"]["MODEL_PATH"])
-        pass_fds = fake.kwargs["pass_fds"]
-        if bound_root == Path("."):
-            original_cwd_fd = os.open(".", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-            try:
-                preexec = fake.kwargs["preexec_fn"]
-                assert callable(preexec)
-                preexec()
-                bound_model_bytes = Path("4stems/model.meta").read_bytes()
-            finally:
-                os.fchdir(original_cwd_fd)
-                os.close(original_cwd_fd)
-        else:
-            bound_model_bytes = (bound_root / "4stems" / "model.meta").read_bytes()
     finally:
         runtime.close()  # type: ignore[attr-defined]
 
-    assert bound_root != model_root
-    assert bound_model_bytes == b"meta bytes"
-    assert pass_fds == (model_root_fd,)
+    assert observed["path"] != model_root
+    assert observed["weights"] == b"meta bytes"
 
 
 def _source_wav(tmp_path: Path, *, duration_sec: float = 1.0) -> Path:
@@ -1298,7 +1332,7 @@ def _run_separator(
         )
     return implementation(
         source_path,
-        source_audio_sha256="a" * 64,
+        source_audio_sha256=hashlib.sha256(source_path.read_bytes()).hexdigest(),
         source_duration_sec=1.0,
         runtime=runtime,
         cache_root=cache_root,
@@ -1365,7 +1399,7 @@ def test_separator_stages_input_wav_and_publishes_exact_native_bytes(
         / "derived"
         / "stems"
         / separator_id
-        / ("a" * 64)
+        / hashlib.sha256(source_path.read_bytes()).hexdigest()
         / load_separator_lock(_lock_path(separator_id)).sha256
         / "drums.wav"
     )
@@ -1485,6 +1519,43 @@ def test_weight_drift_cannot_publish_a_reusable_stem(tmp_path, monkeypatch, drif
         runtime.close()
 
 
+def test_cancellation_survives_postflight_model_drift(tmp_path, monkeypatch):
+    source = _source_wav(tmp_path)
+    model_root, files = _synthetic_model_root(tmp_path, SPLEETER_SEPARATOR_ID)
+    runtime = _attested_runtime(SPLEETER_SEPARATOR_ID, model_root=model_root, model_files=files)
+    cache = tmp_path / "cache"
+
+    def cancel(*args, **kwargs):
+        (model_root / "4stems" / "model.meta").write_bytes(b"drift")
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(separators, "_run_separator_process", cancel)
+    with pytest.raises(KeyboardInterrupt):
+        _run_separator(SPLEETER_SEPARATOR_ID, source, cache_root=cache, runtime=runtime)
+    assert not list(cache.rglob("drums.wav"))
+    runtime.close()
+
+
+def test_source_digest_mismatch_never_invokes_separator(tmp_path, monkeypatch):
+    source = _source_wav(tmp_path)
+    model_root, files = _synthetic_model_root(tmp_path, SPLEETER_SEPARATOR_ID)
+    runtime = _attested_runtime(SPLEETER_SEPARATOR_ID, model_root=model_root, model_files=files)
+    cache = tmp_path / "cache"
+    monkeypatch.setattr(
+        separators, "_run_separator_process", lambda *args, **kwargs: pytest.fail("launched")
+    )
+    with pytest.raises(SeparatorExecutionError, match="source_audio_digest_mismatch"):
+        separators.run_spleeter_drums(
+            source,
+            source_audio_sha256="a" * 64,
+            source_duration_sec=1.0,
+            runtime=runtime,
+            cache_root=cache,
+        )
+    assert not list(cache.rglob("drums.wav"))
+    runtime.close()
+
+
 def test_separator_cache_hit_bypasses_popen_but_reruns_qc(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1532,7 +1603,7 @@ def test_separator_cache_hit_still_rejects_near_silent_cached_bytes(
         / "derived"
         / "stems"
         / SPLEETER_SEPARATOR_ID
-        / ("a" * 64)
+        / hashlib.sha256(source_path.read_bytes()).hexdigest()
         / load_separator_lock(_lock_path(SPLEETER_SEPARATOR_ID)).sha256
         / "drums.wav"
     )
@@ -3512,7 +3583,7 @@ def test_run_separator_rejects_staging_os_error(
     with pytest.raises(SeparatorExecutionError, match="separator_staging_failed") as raised:
         separators.run_spleeter_drums(
             source_path,
-            source_audio_sha256="a" * 64,
+            source_audio_sha256=hashlib.sha256(source_path.read_bytes()).hexdigest(),
             source_duration_sec=1.0,
             runtime=runtime,
             cache_root=tmp_path / "cache",
@@ -3548,7 +3619,7 @@ def test_run_separator_rejects_publish_os_error(
     with pytest.raises(SeparatorExecutionError, match="stem_publish_failed") as raised:
         separators.run_spleeter_drums(
             source_path,
-            source_audio_sha256="a" * 64,
+            source_audio_sha256=hashlib.sha256(source_path.read_bytes()).hexdigest(),
             source_duration_sec=1.0,
             runtime=runtime,
             cache_root=tmp_path / "cache",

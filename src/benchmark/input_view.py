@@ -36,7 +36,7 @@ _MANIFEST_KEYS = frozenset(
     }
 )
 _DIRECTORY_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
-_FILE_OPEN_FLAGS = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW
+_FILE_OPEN_FLAGS = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
 
 
 @dataclass(frozen=True)
@@ -235,7 +235,7 @@ def materialize_full_mix_audio(
 
 def materialize_derived_audio(
     source_audio: ResolvedSourceAudio,
-    derived_audio_path: Path,
+    derived_audio_path: Path | bytes,
     output_path: Path,
     *,
     input_root: Path,
@@ -243,11 +243,13 @@ def materialize_derived_audio(
     max_input_audio_frames: int | None,
 ) -> CanonicalAudio:
     """Canonicalize one retained derived stem with authoritative source identity."""
-    if not isinstance(derived_audio_path, Path):
-        raise TypeError("derived_audio_path must be a Path")
+    if not isinstance(derived_audio_path, (Path, bytes)):
+        raise TypeError("derived_audio_path must be a Path or bytes")
     return _materialize_canonical_audio(
         source_audio,
-        derived_audio_path,
+        BytesIO(derived_audio_path)
+        if isinstance(derived_audio_path, bytes)
+        else derived_audio_path,
         output_path,
         input_root=input_root,
         input_view_id=input_view_id,
@@ -278,7 +280,9 @@ def _materialize_canonical_audio(
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     samples, _ = librosa.load(source_input, sr=44100, mono=True, res_type="soxr_hq")
-    soundfile.write(output_path, samples, 44100, format="WAV", subtype="PCM_16")
+    encoded = BytesIO()
+    soundfile.write(encoded, samples, 44100, format="WAV", subtype="PCM_16")
+    output_path.write_bytes(encoded.getbuffer())
     return load_materialized_audio(
         path=output_path,
         source_audio_id=source_audio.source_audio_id,

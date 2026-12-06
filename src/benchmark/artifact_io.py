@@ -26,7 +26,8 @@ def read_regular_file_no_follow(path: Path) -> bytes:
         raise TypeError("path must be a Path")
     no_follow = getattr(os, "O_NOFOLLOW", 0)
     close_on_exec = getattr(os, "O_CLOEXEC", 0)
-    descriptor = os.open(path, os.O_RDONLY | no_follow | close_on_exec)
+    nonblocking = getattr(os, "O_NONBLOCK", 0)
+    descriptor = os.open(path, os.O_RDONLY | no_follow | close_on_exec | nonblocking)
     try:
         return _read_regular_file_descriptor(descriptor)
     finally:

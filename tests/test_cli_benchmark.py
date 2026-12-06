@@ -2592,9 +2592,10 @@ def test_publish_mlflow_cohort_emits_canonical_publication_summary(
     monkeypatch.setattr(benchmark_module, "_build_mlflow_client", fake_client)
     monkeypatch.setattr(mlflow_module, "publish_mlflow_projection", fake_publish)
 
+    scope = "pilot" if pilot_scope_sha256 else "reviewed"
     result = CliRunner().invoke(
         main,
-        _mlflow_publication_cli_args(reports_path, "reviewed")
+        _mlflow_publication_cli_args(reports_path, scope)
         + (["--pilot-scope-sha256", pilot_scope_sha256] if pilot_scope_sha256 else []),
         catch_exceptions=False,
     )
@@ -2606,7 +2607,7 @@ def test_publish_mlflow_cohort_emits_canonical_publication_summary(
     assert captured["projection"] == (
         sentinel_reports,
         captured["reports_path"],
-        "reviewed",
+        scope,
         pilot_scope_sha256,
     )
     assert captured["client_uri"] == "https://mlflow.example.com"

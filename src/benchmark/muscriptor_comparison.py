@@ -23,6 +23,10 @@ from src.benchmark.backend_identity import (
 )
 from src.benchmark.cohort_scoring import SCORING_VERSION, CohortIdentity
 from src.benchmark.input_view import BENCHMARK_INPUT_VIEW_IDS, FULL_MIX_INPUT_VIEW_ID
+from src.benchmark.muscriptor_corpus_run import (
+    inference_config_sha256 as muscriptor_inference_config_sha256,
+)
+from src.benchmark.oaf_corpus_run import inference_config_sha256 as oaf_inference_config_sha256
 from src.benchmark.published_comparison import (
     COMPARISON_SCHEMA,
     COMPARISON_TITLE,
@@ -70,6 +74,9 @@ from src.benchmark.stem_pilot_inputs import (
 )
 from src.benchmark.taxonomy import DTX_LANE_MAP_VERSION, TAXONOMY_VERSION
 
+PILOT_COMPARISON_SCHEMA = "crux.oaf-muscriptor-comparison/v2"
+PILOT_TOLERANCES_MS = (30, 50, 100)
+
 
 def load_reviewed_subset_manifest(path: Path):
     """Load HPA-327 only when an optional subset filter is requested."""
@@ -112,8 +119,8 @@ class ComparisonRequest:
     output_dir: Path
     subset_manifest_path: Path | None = None
     mode: Literal["same-input", "same-model"] = "same-input"
-    left_label: str = "oaf"
-    right_label: str = "muscriptor"
+    left_label: str | None = None
+    right_label: str | None = None
     scope_path: Path | None = None
 
     def __post_init__(self) -> None:
@@ -137,6 +144,12 @@ class ComparisonRequest:
             raise ValueError("scope and subset-manifest are mutually exclusive")
         if self.mode not in {"same-input", "same-model"}:
             raise ValueError("invalid comparison mode")
+        if self.mode == "same-model" and (self.left_label is None or self.right_label is None):
+            raise ValueError("same-model comparisons require --left-label and --right-label")
+        if self.left_label is None:
+            object.__setattr__(self, "left_label", "oaf")
+        if self.right_label is None:
+            object.__setattr__(self, "right_label", "muscriptor")
         labels = (self.left_label, self.right_label)
         if any(not isinstance(v, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", v) for v in labels):
             raise ValueError("comparison labels must use letters, digits, underscores or hyphens")
@@ -689,6 +702,8 @@ def _pilot_ids(path: Path, left: _RunEvidence, right: _RunEvidence, mode: str) -
             "completed_at"
         ):
             _fail("complete pilot run lacks completed_at")
+        if run.snapshot.get("overall_status") == "complete" and run.reports.population.failed_count:
+            _fail("complete pilot run contains failed items")
         for field in ("success_count", "failed_count", "skipped_count", "quarantined_count"):
             if run.snapshot.get(field) != getattr(run.reports.population, field):
                 _fail(f"pilot run count mismatch for {field}")
@@ -704,11 +719,14 @@ def _pilot_ids(path: Path, left: _RunEvidence, right: _RunEvidence, mode: str) -
         if run.identity.input_view_id not in BENCHMARK_INPUT_VIEW_IDS:
             _fail("pilot input view is unsupported")
         _hash(run.snapshot.get("prepared_input_manifest_sha256"), "prepared_input_manifest_sha256")
-        if not run.identity.inference_config or sha256_hex(
-            canonical_json_bytes(run.identity.inference_config)
-        ) != run.snapshot.get("inference_config_sha256"):
+        config_sha = (
+            muscriptor_inference_config_sha256
+            if run.identity.backend_id == MUSCRIPTOR_BACKEND_ID
+            else oaf_inference_config_sha256
+        )
+        if config_sha(run.identity.inference_config) != run.snapshot.get("inference_config_sha256"):
             _fail("pilot inference config digest mismatch")
-        if {a.tolerance_ms for a in run.reports.aggregates} != {30, 50, 100}:
+        if {a.tolerance_ms for a in run.reports.aggregates} != set(PILOT_TOLERANCES_MS):
             _fail("pilot requires raw and aligned scores at 30, 50, and 100 ms")
     if mode == "same-model" and (
         left.identity.input_view_id != FULL_MIX_INPUT_VIEW_ID
@@ -901,6 +919,7 @@ def compare_oaf_muscriptor(request: ComparisonRequest) -> ComparisonOutcome:
                 for run in (left, right)
             ),
             pairable_ids,
+            include_event_counts=pilot,
             **labels,
         )
         class_rows, class_exclusions = _paired_class_rows(
@@ -943,6 +962,7 @@ def compare_oaf_muscriptor(request: ComparisonRequest) -> ComparisonOutcome:
             timing_manifest,
             request.subset_manifest_path,
             subset_manifest,
+            schema=PILOT_COMPARISON_SCHEMA if pilot else COMPARISON_SCHEMA,
             identity=identity,
             **labels,
         )
@@ -952,11 +972,18 @@ def compare_oaf_muscriptor(request: ComparisonRequest) -> ComparisonOutcome:
             )
         title = (
             COMPARISON_TITLE
-            if labels == {"left_label": "oaf", "right_label": "muscriptor"}
+            if request.mode == "same-input"
+            and labels == {"left_label": "oaf", "right_label": "muscriptor"}
             else f"{request.left_label} vs {request.right_label}"
         )
         write_comparison_artifacts(
-            request.output_dir, song_rows, class_rows, summary, title=title, **labels
+            request.output_dir,
+            song_rows,
+            class_rows,
+            summary,
+            title=title,
+            include_song_event_counts=pilot,
+            **labels,
         )
     except ComparisonIntegrityError:
         raise
