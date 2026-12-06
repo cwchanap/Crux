@@ -278,15 +278,20 @@ measurements describe agreement with frozen authored charts for
 `fixed_candidates_not_listening_reviewed`.
 
 Summary lookup uses `crux.comparison_id`, projection version, scope and
-`crux.record_type=paired_summary`. A new final snapshot or preparation
-metrics digest gives a new comparison identity. Other changes to uploaded
-bytes under an existing finished identity yield `run_conflict`. Keep the
-source evidence frozen while regenerating and publishing. For remote signoff,
-download the artifacts and compare digests for all seven runs, then repeat
-publication and check that all seven completed run IDs match.
+`crux.record_type=paired_summary`. The comparison identity includes the six
+final snapshot digests, the preparation metrics digests and the pipeline
+timing digest. A missing pipeline timing file has an explicit null digest.
+Other changes to uploaded bytes under an existing finished identity yield
+`run_conflict`. Keep the source evidence frozen while regenerating and
+publishing. For remote signoff, download the artifacts and compare digests
+for all seven runs, then repeat publication and check that all seven
+completed run IDs match.
 
 The notebook can retain a `pipeline-metrics.json` file in the comparison
 root. When present it is the 36th summary artifact. It binds the original
 end-to-end wall time for each of the six pipelines to that pipeline's final
 snapshot digest and includes separate scoring wall time where measured.
 Regenerate comparisons from the retained timings to reproduce the projection.
+For the published December pilot, use the scientific revision recorded in the
+receipt to reproduce its original comparison identity and artifact hashes.
+[Publication receipt](../../artifacts/benchmark/hpa-319/september/colab-final/publication.json)

@@ -137,6 +137,8 @@ def evidence(tmp_path):
             "mode": "raw",
             "tolerance_ms": 50,
             "pairable_song_count": len(ids),
+            left: {"tp": 50, "fp": 50, "fn": 50},
+            right: {"tp": 52, "fp": 48, "fn": 48},
             "delta": {"f1": Decimal("0.02")},
         }
         summary = {
@@ -300,3 +302,60 @@ def test_summary_rejects_song_csv_from_another_generation(evidence):
     with staged_summary_snapshot(comparisons, prepared) as stage:
         with pytest.raises(MlflowProjectionError, match="does not match paired song"):
             build_stem_pilot_projection(stage)
+
+
+@pytest.mark.parametrize("mutation", ["outcome", "counts", "defined_population", "same_input"])
+def test_rejects_inconsistent_expansion_evidence(evidence, mutation):
+    comparisons, prepared = evidence
+    left, right = PAIRS[-1] if mutation == "same_input" else PAIRS[0]
+    path = comparisons / f"{left}_vs_{right}" / "summary.json"
+    summary = strict_json_loads(path.read_bytes())
+    decision = summary["decision"]
+    if mutation == "outcome":
+        decision["outcome"] = "does_not_pass"
+    elif mutation == "counts":
+        # Displayed F1 rounds to a +0.020000 delta but the exact delta falls below the threshold.
+        for row in (summary["primary"], decision["defined_primary"]):
+            row[left].update(tp=50000000, fp=50000000, fn=50000000)
+            row[right].update(tp=51999999, fp=48000001, fn=48000001)
+    elif mutation == "defined_population":
+        decision["defined_primary"]["pairable_song_count"] -= 1
+    else:
+        decision["outcome"] = "pass"
+    _write(path, summary)
+    with (
+        staged_summary_snapshot(comparisons, prepared) as stage,
+        pytest.raises(MlflowProjectionError),
+    ):
+        build_stem_pilot_projection(stage)
+
+
+def test_pipeline_metrics_bytes_distinguish_summary_lookup_identity(evidence):
+    comparisons, prepared = evidence
+    path = comparisons / "pipeline-metrics.json"
+    timings = {
+        label: {
+            "snapshot_sha256": _digest(label),
+            "final_run_wall_seconds": 10,
+            "scoring_wall_seconds": None,
+        }
+        for label in COHORT_LABELS
+    }
+
+    def projected_identity():
+        with staged_summary_snapshot(comparisons, prepared) as stage:
+            projection = build_stem_pilot_projection(stage)
+            body = strict_json_loads((stage / "stem-pilot-summary.json").read_bytes())
+            return projection.tags["crux.comparison_id"], body["pipeline_metrics_sha256"]
+
+    without_timing, digest = projected_identity()
+    assert digest is None
+    original_sha = _write(path, timings)
+    original = projected_identity()
+    assert original[1] == original_sha
+    assert projected_identity() == original
+    timings[COHORT_LABELS[0]]["final_run_wall_seconds"] += 1
+    changed_sha = _write(path, timings)
+    changed = projected_identity()
+    assert changed[1] == changed_sha
+    assert len({without_timing, original[0], changed[0]}) == 3

@@ -1809,15 +1809,23 @@ def _run_separator_drums(
                 output_dir=output_dir,
             )
             pass_fds = (runtime.model_root_fd,) if isinstance(runtime.model_root_fd, int) else ()
-            _run_separator_process(
-                argv,
-                cwd=workdir,
-                env=runtime.launch_environment,
-                pass_fds=pass_fds,
-                model_root_cwd_fd=(
-                    runtime.model_root_fd if runtime.model_root_launch_path == Path(".") else None
-                ),
-            )
+            # The descriptor pins the directory, but weights inside it can change.
+            # Verify the inference interval before any result enters the shared cache.
+            revalidate_separator_model_root(runtime)
+            try:
+                _run_separator_process(
+                    argv,
+                    cwd=workdir,
+                    env=runtime.launch_environment,
+                    pass_fds=pass_fds,
+                    model_root_cwd_fd=(
+                        runtime.model_root_fd
+                        if runtime.model_root_launch_path == Path(".")
+                        else None
+                    ),
+                )
+            finally:
+                revalidate_separator_model_root(runtime)
             output_path = output_dir / lock.expected_drum_stem_relative_path
             try:
                 stem_bytes = read_regular_file_no_follow(output_path)

@@ -1059,19 +1059,32 @@ def test_pilot_verifies_original_scope_bytes(pilot_request, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "count,wins,delta,expected",
+    "count,wins,total_events,expected",
     [
-        (23, 23, "0.5", "inconclusive"),
-        (24, 15, "0.020000", "pass"),
-        (25, 15, "0.020000", "pass"),
-        (25, 15, "0.019999", "does_not_pass"),
-        (25, 14, "0.020000", "does_not_pass"),
+        (23, 23, 100_000, "inconclusive"),
+        (24, 15, 100_000, "pass"),
+        (25, 15, 100_000, "pass"),
+        # The two displayed F1s still differ by 0.020000, but 2000/100001 < 0.02.
+        (25, 15, 100_001, "does_not_pass"),
+        (25, 14, 100_000, "does_not_pass"),
     ],
 )
-def test_expansion_screen_thresholds(count, wins, delta, expected):
-    from src.benchmark.muscriptor_comparison import _decision_outcome
+def test_expansion_screen_thresholds(count, wins, total_events, expected):
+    from src.benchmark.muscriptor_comparison import expansion_screen_outcome
 
-    assert _decision_outcome(count, wins, Decimal(delta)) == expected
+    left = {"tp": 50_000, "fp": total_events - 50_000, "fn": total_events - 50_000}
+    right = {"tp": 52_000, "fp": total_events - 52_000, "fn": total_events - 52_000}
+    assert expansion_screen_outcome(count, wins, left, right) == expected
+
+
+@pytest.mark.parametrize(
+    "counts", [None, {}, {"tp": 0, "fp": 0, "fn": 0}, {"tp": 1, "fp": -1, "fn": 0}]
+)
+def test_expansion_screen_requires_valid_counts_for_covered_pairs(counts):
+    from src.benchmark.muscriptor_comparison import expansion_screen_outcome
+
+    with pytest.raises(ValueError):
+        expansion_screen_outcome(24, 24, {"tp": 1, "fp": 0, "fn": 0}, counts)
 
 
 def test_same_input_tf215_and_muscriptor_require_identical_bytes(pilot_request):

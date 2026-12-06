@@ -1,0 +1,13 @@
+{
+  "exit_code": 143,
+  "predictions": [
+    {
+      "path": "runs/muscriptor/predictions/85/e49adc39d1cf07db6d5807e8d1dc2925071c4539a2a0c6e8fb3cd54828618cc4/2bce85f8797d509f7f93a3eb4ebb6e890bd5d18c94cdaacf8b47fea49e380682/1d6644a486ca71f99308cfe827e4745f16a24f070664d535d1615e23d8e30065.jsonl",
+      "sha256": "a5c6502fef5cd12cac333dfce733df8d0a13af053ff6305d17190c12218bd36b",
+      "simfile_id": 85
+    }
+  ],
+  "resumed": true,
+  "run_id": "muscriptor-6f8e5bbfac5f962d",
+  "view": "htdemucs"
+}
