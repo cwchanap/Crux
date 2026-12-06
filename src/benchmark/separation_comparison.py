@@ -122,12 +122,13 @@ def _quantize(value: Decimal) -> Decimal:
     return value.quantize(_SIX_PLACES, rounding=ROUND_HALF_EVEN)
 
 
-def _metric(
+def event_micro_metrics(
     tp: int,
     fp: int,
     fn: int,
-    duration_seconds: Decimal | None,
+    duration_seconds: Decimal | None = None,
 ) -> dict[str, object]:
+    """Derive six-decimal event-micro metrics from pooled counts."""
     precision = _quantize(Decimal(tp) / Decimal(tp + fp)) if tp + fp else None
     recall = _quantize(Decimal(tp) / Decimal(tp + fn)) if tp + fn else None
     f1 = _quantize(Decimal(2 * tp) / Decimal(2 * tp + fp + fn)) if 2 * tp + fp + fn else None
@@ -215,7 +216,7 @@ def aggregate_paired_event_micro(
             tp = sum(getattr(pair[index], "true_positives") for pair in grouped_rows)
             fp = sum(getattr(pair[index], "false_positives") for pair in grouped_rows)
             fn = sum(getattr(pair[index], "false_negatives") for pair in grouped_rows)
-            metrics[label] = _metric(tp, fp, fn, duration)
+            metrics[label] = event_micro_metrics(tp, fp, fn, duration)
         left_metric = metrics[left_label]
         right_metric = metrics[right_label]
         rows.append(
@@ -808,4 +809,5 @@ __all__ = [
     "SeparationComparisonRequest",
     "aggregate_paired_event_micro",
     "compare_oaf_separation",
+    "event_micro_metrics",
 ]

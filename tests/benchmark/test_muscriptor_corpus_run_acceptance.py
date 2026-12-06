@@ -20,6 +20,7 @@ from src.benchmark.muscriptor_corpus_run import (
     parse_muscriptor_corpus_run,
     run_muscriptor_corpus,
 )
+from src.benchmark.prediction_artifact import read_prediction_artifact, render_prediction_artifact
 from src.benchmark.reports import read_cohort_reports, write_cohort_reports
 from tests.benchmark.muscriptor_run_fixtures import (
     SHA_A,
@@ -320,12 +321,48 @@ def test_prepared_run_scope_reports_recovery_and_prediction_identity(
     prior_reference = reference
     reference = replace(reference, manifest_sha256=SHA_A)
     monkeypatch.setattr(prepared, "REFERENCE_MANIFEST_SHA256", SHA_A)
+
+    def interrupt_after_checkpoint(_):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(runner.CacheIndexStore, "load", interrupt_after_checkpoint)
+        with pytest.raises(KeyboardInterrupt):
+            run(1, output_dir=legacy_root)
+    interrupted_snapshot = parse_muscriptor_corpus_run(legacy_run.read_bytes())
+    interrupted_song = interrupted_snapshot["items"][0]
+    assert "execution_disposition" not in interrupted_song
+    for field in runner._RESUME_EVIDENCE_FIELDS:
+        assert interrupted_song[field] == ok[field]
+
+    scoped_artifact = legacy_root / ok["prediction_path"]
+    original = read_prediction_artifact(scoped_artifact.read_bytes())
+    altered = render_prediction_artifact(replace(original.prediction, events=()))
+    assert altered != original.content
+    scoped_artifact.write_bytes(altered)
+    run(1, output_dir=legacy_root)
+    rejected = parse_muscriptor_corpus_run(legacy_run.read_bytes())["items"][0]
+    assert rejected["runner_failure_code"] == "prediction_artifact_invalid"
+    assert rejected["prediction_artifact_sha256"] == original.artifact_sha256
+    scoped_artifact.write_bytes(original.content)
+
     resumed_legacy = run(1, output_dir=legacy_root)
     assert resumed_legacy.run_path == legacy_run
     migrated = parse_muscriptor_corpus_run(resumed_legacy.run_path.read_bytes())
     assert migrated["items"][0]["execution_disposition"] == "resumed"
     assert migrated["items"][0]["prediction_path"] == cached["prediction_path"]
     assert calls == ["10/audio.wav", "20/audio.wav"]
+
+    legacy_run.write_bytes(b"{")
+    environment["python_version"] = "3.12.9"
+    replacement_environment = run(1, output_dir=legacy_root)
+    assert replacement_environment.run_path != legacy_run
+    new_checkpoint = parse_muscriptor_corpus_run(replacement_environment.run_path.read_bytes())
+    assert new_checkpoint["environment_sha256"] == sha256_hex(canonical_json_bytes(environment))
+    assert new_checkpoint["items"][0]["execution_disposition"] == "inferred"
+    assert legacy_run.read_bytes() == b"{"
+    assert calls.pop() == "10/audio.wav"
+    environment["python_version"] = "3.12.8"
     reference = prior_reference
     monkeypatch.setattr(prepared, "REFERENCE_MANIFEST_SHA256", SHA_C)
     write_view((10, 20, 30))

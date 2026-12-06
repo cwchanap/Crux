@@ -37,6 +37,7 @@ from src.benchmark.muscriptor_comparison import (
 )
 from src.benchmark.published_comparison import SONG_EVENT_COUNT_FIELDS, csv_decimal, metric_delta
 from src.benchmark.reports import _csv_int, song_f1_from_counts
+from src.benchmark.separation_comparison import event_micro_metrics
 from src.benchmark.stem_pilot_inputs import (
     RANKED_SIMFILE_IDS,
     REFERENCE_MANIFEST_SHA256,
@@ -51,6 +52,7 @@ VIEW_IDS = {
     "htdemucs": HTDEMUCS_INPUT_VIEW_ID,
 }
 BACKENDS = {"oaf": OAF_TF215_BACKEND_ID, "muscriptor": MUSCRIPTOR_BACKEND_ID}
+_RUNTIME_DIGEST_FIELDS = {"oaf": "runtime_sha256", "muscriptor": "environment_sha256"}
 COHORT_LABELS = tuple(f"{model}_{view}" for model in BACKENDS for view in VIEW_IDS)
 PAIRS = (
     *(
@@ -194,8 +196,11 @@ def _model_evidence(label, model, manifests):
     _require(isinstance(model["cohort_id"], str) and model["cohort_id"], "missing cohort identity")
     for field in ("snapshot_sha256", "model_lock_sha256", "inference_config_sha256"):
         require_sha256(model[field], field)
-    if family == "oaf" or model.get("runtime_sha256") is not None:
-        require_sha256(model["runtime_sha256"], "runtime_sha256")
+    for field in _RUNTIME_DIGEST_FIELDS.values():
+        value = model.get(field)
+        if field == _RUNTIME_DIGEST_FIELDS[family] or value is not None:
+            _require(isinstance(value, str), f"missing {field} for {label}")
+            require_sha256(value, field)
     population = model["population"]
     counts = [population[f"{s}_count"] for s in ("success", "failed", "skipped", "quarantined")]
     _require(
@@ -318,7 +323,7 @@ def _validate_pair_csvs(stage, pair, left, right, pairing, grid, decision):
             deltas[simfile_id] = delta
     for view, song_counts in counts.items():
         _require(set(song_counts) == ids, f"incomplete paired song grid for {view}")
-        _validate_pooled_counts(grid[view], labels, song_counts.values())
+        _validate_pooled_metrics(grid[view], labels, song_counts.values())
     _require(
         set(deltas) == set(decision["defined_ids"])
         and ids - set(deltas) == set(decision["undefined_ids"])
@@ -330,13 +335,31 @@ def _validate_pair_csvs(stage, pair, left, right, pairing, grid, decision):
     return [counts[_PRIMARY_VIEW][simfile_id] for simfile_id in deltas]
 
 
-def _validate_pooled_counts(row, labels, song_counts):
+def _validate_pooled_metrics(row, labels, song_counts):
+    expected = {}
     for label in labels:
-        for field in SONG_EVENT_COUNT_FIELDS:
+        counts = {
+            field: sum(song[label][field] for song in song_counts)
+            for field in SONG_EVENT_COUNT_FIELDS
+        }
+        for field, count in counts.items():
             value = row[label][field]
             _require(
-                type(value) is int and value == sum(song[label][field] for song in song_counts),
+                type(value) is int and value == count,
                 "pooled event counts disagree with paired song evidence",
+            )
+        expected[label] = event_micro_metrics(**counts)
+    left, right = labels
+    measures = ("precision", "recall", "f1")
+    expected["delta"] = {
+        field: metric_delta(expected[left][field], expected[right][field]) for field in measures
+    }
+    for label, scores in expected.items():
+        for field in measures:
+            value = row[label][field]
+            _require(
+                (value is None or _number(value)) and value == scores[field],
+                f"pooled {label} {field} disagrees with event counts",
             )
 
 
@@ -353,7 +376,7 @@ def _validate_expansion_decision(summary, left, right, defined_song_counts, same
             "invalid defined primary population",
         )
         primary = summary["primary"]
-        _validate_pooled_counts(row, (left, right), defined_song_counts)
+        _validate_pooled_metrics(row, (left, right), defined_song_counts)
         if count == primary["pairable_song_count"]:
             _require(row == primary, "defined primary differs from the full success intersection")
         left_counts, right_counts = row[left], row[right]
@@ -468,6 +491,12 @@ def _build_summary(stage):
         len({model["cohort_id"] for model in cohorts.values()}) == 6,
         "six distinct cohorts required",
     )
+    for family, runtime_field in _RUNTIME_DIGEST_FIELDS.items():
+        family_cohorts = [cohorts[f"{family}_{view}"] for view in VIEW_IDS]
+        identities = {
+            (cohort[runtime_field], cohort["model_lock_sha256"]) for cohort in family_cohorts
+        }
+        _require(len(identities) == 1, f"inconsistent {family} runtime or model lock across views")
     ordered = [
         {
             "label": label,

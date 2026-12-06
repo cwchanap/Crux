@@ -2,6 +2,12 @@
 
 Three of four stem comparisons met the predeclared expansion screen. Both stem views passed for OaF. HTDemucs passed for MuScriptor by 0.000572 above the pooled F1 threshold. The pilot measured agreement with authored drum charts for 30 fixed candidates awaiting listening review (`fixed_candidates_not_listening_reviewed`).
 
+## Evidence revisions
+
+The live Colab runs, managed QA log, Drive interruption receipt, and seven verified DagsHub runs below come from scientific revision `4644f3eb899d05fab0798ce0927cd9852590075a`. That revision used notebook SHA-256 `0a74fc9dbad4485ad579b9ec8e587b1b56489286fef5256ce6bdb30d569ee1f9`, published the paired summary in `crux.oaf-muscriptor-comparison/v1`, and recorded the interruption against its flat MuScriptor prediction cache. [Notebook at the scientific revision](https://github.com/cwchanap/Crux/blob/4644f3eb899d05fab0798ce0927cd9852590075a/notebooks/stem_benchmark_colab.ipynb)
+
+Later PR revisions add the v2 comparison format, environment-bound MuScriptor run IDs, and updated Drive recovery. Verification of those changes rebuilt all seven comparisons and the v2 publication artifacts locally from the retained cohort reports. The metrics and expansion decisions matched the historical publication. Local simulations exercised the updated notebook's Drive recovery and interruption handling.
+
 ## Methods and populations
 
 The GPU phase prepared the shared Spleeter 4-stem and HTDemucs drum inputs and ran the locked MuScriptor medium checkpoint with CUDA float32. The CPU phase ran all three views with the TensorFlow 2.15.1 OaF backend. Both models consumed the same prepared mono 44.1 kHz PCM16 bytes for each song and view. MuScriptor weights use the CC BY-NC 4.0 license.
@@ -113,7 +119,7 @@ These overlapping integration and final rows recorded different canonical input 
 | spleeter | 276 | 52b6f4f7d564 | 4779fd0c1b3f | oaf, muscriptor |
 | spleeter | 85 | 9cd82410b780 | 76af6776843f | oaf, muscriptor |
 
-Scientific revision `4644f3eb899d05fab0798ce0927cd9852590075a`. Scope SHA-256 `e215d8070d38b325b66a6dbaccbfbbe291c965eb683e6922b4692574ef06f666`. Notebook SHA-256 `0a74fc9dbad4485ad579b9ec8e587b1b56489286fef5256ce6bdb30d569ee1f9`. Evidence ZIP SHA-256 `d991aa41ecc2e0c4437e65850da977880371861d6c9ab03728263e880c1c062d`. The archive index binds each cohort and final snapshot to its projection fingerprint, prepared manifest and selected separator lock. [Retained evidence ZIP](<../../artifacts/benchmark/hpa-319/september/colab-final/final-evidence.zip>)
+Scope SHA-256 `e215d8070d38b325b66a6dbaccbfbbe291c965eb683e6922b4692574ef06f666`. Evidence ZIP SHA-256 `d991aa41ecc2e0c4437e65850da977880371861d6c9ab03728263e880c1c062d`. The archive index binds each cohort and final snapshot to its projection fingerprint, prepared manifest and selected separator lock. [Retained evidence ZIP](<../../artifacts/benchmark/hpa-319/september/colab-final/final-evidence.zip>)
 
 Managed Colab passed all 1,450 focused tests at the scientific revision, plus `ruff check .`, `ruff format --check src tests`, and `pylint --errors-only src`. The notebook with the Drive retry and final-cache changes passed a separate Ruff check. [Managed check log](../../artifacts/benchmark/hpa-319/september/colab-final/qa.log)
 
