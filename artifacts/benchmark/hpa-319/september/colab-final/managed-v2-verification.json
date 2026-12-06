@@ -1,0 +1,47 @@
+{
+  "publication": {
+    "artifact_hashes_verified": 36,
+    "comparison_id": "d21e46b17731bf0673815cbbaea67c83de2926e90a45c963738149f1f8152c35",
+    "comparison_version": "crux.oaf-muscriptor-comparison/v2",
+    "experiment": "crux-benchmark",
+    "experiment_id": "0",
+    "first_publish": "published",
+    "implementation_revision": "b55abbc5308559ab29fdd944281f21b2a76c9a7e",
+    "matched_pairs": {
+      "muscriptor_full_mix_vs_muscriptor_htdemucs": 30,
+      "muscriptor_full_mix_vs_muscriptor_spleeter": 30,
+      "oaf_full_mix_vs_muscriptor_full_mix": 30,
+      "oaf_full_mix_vs_oaf_htdemucs": 30,
+      "oaf_full_mix_vs_oaf_spleeter": 30,
+      "oaf_htdemucs_vs_muscriptor_htdemucs": 30,
+      "oaf_spleeter_vs_muscriptor_spleeter": 30
+    },
+    "metrics_verified": 1301,
+    "notebook_sha256": "7124def75432f47cea8ad04c77138ca23a2f103cf377207cbc1cb69248403159",
+    "original_metrics_and_decisions_matched": true,
+    "projection_sha256": "9869c8b0edcf35be03157df154dc7a6c4e7d5dae81494b33329ac6cad41b3bde",
+    "receipt_kind": "managed_colab_paired_summary_replay",
+    "retained_evidence_sha256": "d991aa41ecc2e0c4437e65850da977880371861d6c9ab03728263e880c1c062d",
+    "run_id": "61448861da874745b628913bbad27878",
+    "run_status": "FINISHED",
+    "scientific_revision": "4644f3eb899d05fab0798ce0927cd9852590075a",
+    "second_publish": "already_published",
+    "summary_sha256": "1f327701c56fbe0269abdabfb1e59d07f642d52aebeac5dcf586aa0853479231",
+    "tracking_uri": "https://dagshub.com/cwchanap/Crux.mlflow"
+  },
+  "recovery": {
+    "corrupted_drive_receipt_rejected": true,
+    "failed_transfer_kept_previous_receipt": true,
+    "fixture_only": true,
+    "fixture_songs": 3,
+    "implementation_revision": "b55abbc5308559ab29fdd944281f21b2a76c9a7e",
+    "interrupted_process_exit_code": -15,
+    "matching_drill_proof_reused": true,
+    "notebook_sha256": "7124def75432f47cea8ad04c77138ca23a2f103cf377207cbc1cb69248403159",
+    "obsolete_drill_proof_retained": true,
+    "original_wall_seconds_retained": 42.0,
+    "restored_predictions_verified": 1,
+    "storage": "colab_vm_fixture"
+  },
+  "staging_regressions_passed_on_managed_colab": 2
+}

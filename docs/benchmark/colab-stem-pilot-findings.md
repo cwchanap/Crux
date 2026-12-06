@@ -6,7 +6,9 @@ Three of four stem comparisons met the predeclared expansion screen. Both stem v
 
 The live Colab runs, managed QA log, Drive interruption receipt, and seven verified DagsHub runs below come from scientific revision `4644f3eb899d05fab0798ce0927cd9852590075a`. That revision used notebook SHA-256 `0a74fc9dbad4485ad579b9ec8e587b1b56489286fef5256ce6bdb30d569ee1f9`, published the paired summary in `crux.oaf-muscriptor-comparison/v1`, and recorded the interruption against its flat MuScriptor prediction cache. [Notebook at the scientific revision](https://github.com/cwchanap/Crux/blob/4644f3eb899d05fab0798ce0927cd9852590075a/notebooks/stem_benchmark_colab.ipynb)
 
-Later PR revisions add the v2 comparison format, environment-bound MuScriptor run IDs, and updated Drive recovery. Verification of those changes rebuilt all seven comparisons and the v2 publication artifacts locally from the retained cohort reports. The metrics and expansion decisions matched the historical publication. Local simulations exercised the updated notebook's Drive recovery and interruption handling.
+Managed Colab replayed the retained cohort reports at implementation revision `b55abbc5308559ab29fdd944281f21b2a76c9a7e`. All seven v2 comparisons paired the same 30 candidates and reproduced the historical metrics and expansion decisions. Two publish calls returned the same v2 DagsHub run. Colab read back 1,301 metrics and checked all 36 artifact hashes. [Verification receipt](../../artifacts/benchmark/hpa-319/september/colab-final/managed-v2-verification.json) · [v2 DagsHub run](<https://dagshub.com/cwchanap/Crux.mlflow/#/experiments/0/runs/61448861da874745b628913bbad27878>)
+
+A three-song fixture on the managed Colab VM exercised the updated notebook's interruption and restore functions using VM storage and `rsync`. The notebook stopped the fixture process after one prediction, verified the recovered bytes, preserved the original timing after an incomplete transfer, and rejected a corrupted receipt. The prepared WAV staging regressions passed for both runners on the same VM.
 
 ## Methods and populations
 
