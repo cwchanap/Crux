@@ -31,7 +31,7 @@ Seven `compare-oaf-muscriptor` calls receive the original `--scope`. Four compar
 
 The notebook publishes six grouped cohorts and one summary to the Crux DagsHub experiment. Its summary projection stages all 28 comparison artifacts under unique basenames, the six preparation manifests and sidecars, pipeline timings and the machine-generated summary. For each pass the notebook independently calls `MlflowClient.get_run`, verifies finished state, experiment, tags, counts and projected metrics, and downloads every expected artifact for a SHA-256 match. It rebuilds all seven comparisons, repeats publication and requires the same seven run IDs. To retry only publication after an upload failure, restore the healthy evidence, run the shared setup and envelope-validation cell, then run the comparison and publication cells. The code reads the six saved records directly. Keep the publication cell's elapsed time and the returned IDs in the measured findings. [DagsHub experiment](https://dagshub.com/cwchanap/Crux.mlflow)
 
-Capture the completed CPU and GPU stages and the DagsHub six model/input labels and comparison summary through MCP. Link the retained evidence, screenshots, seven run URLs, readback outcome, primary and supporting scores, measured costs, four decisions and limitations in the findings once measurements exist.
+Capture the completed CPU and GPU stages and the DagsHub six model/input labels and comparison summary through MCP. The final pilot records those captures, the seven run URLs, the two-pass readback, scores, measured costs and all four expansion decisions. [Measured findings](colab-stem-pilot-findings.md)
 
 ## Evidence and access
 
