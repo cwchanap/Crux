@@ -19,6 +19,10 @@ from typing import Any
 from urllib.parse import urlsplit
 
 COLAB_SCOPE = "https://www.googleapis.com/auth/colaboratory"
+_CLIENT_ID_ENV = "COLAB_OAUTH_CLIENT_ID"
+_CLIENT_SECRET_ENV = "COLAB_OAUTH_CLIENT_SECRET"
+_DESKTOP_AUTH_URL = "https://accounts.google.com/o/oauth2/auth"
+_GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 _API_ROOT = "https://colaboratory.googleapis.com"
 _SPEC = {"variant": "VARIANT_GPU", "accelerator": "T4", "shape": "SHAPE_STANDARD"}
 _POLL_SECONDS = 3.0
@@ -30,7 +34,7 @@ _RETRYABLE = {408, 429, 500, 502, 503, 504}
 
 
 class ColabError(RuntimeError):
-    """A credential-free diagnostic for a Colab checkpoint failure."""
+    """A diagnostic that omits Colab credentials."""
 
 
 class _RequestError(ColabError):
@@ -340,18 +344,89 @@ def _safe_reason(value: object) -> bool:
     return isinstance(value, str) and re.fullmatch(r"[A-Z][A-Z0-9_]{0,62}", value) is not None
 
 
-@contextmanager
-def open_colab_api(oauth_client: Path, credentials_path: Path | None = None) -> Iterator[ColabAPI]:
-    config = _read_desktop_config(oauth_client)
-    cache = credentials_path or _default_credentials_path()
-    if oauth_client.resolve() == cache.resolve():
+def _resolve_oauth_config(
+    oauth_client: Path | None, credentials_path: Path | None
+) -> tuple[dict[str, Any], Path]:
+    cache = credentials_path.expanduser() if credentials_path else _default_credentials_path()
+    if oauth_client is not None and oauth_client.expanduser().resolve() == cache.resolve():
         raise ColabError("the OAuth client JSON and user credentials cache must be different files")
+    return resolve_desktop_config(oauth_client), cache
+
+
+def authorize_colab(
+    oauth_client: Path | None = None,
+    credentials_path: Path | None = None,
+    *,
+    open_browser: bool = True,
+    port: int = 0,
+) -> Path:
+    """Authorize a Google account for Colab and return the saved credential path."""
+    if not 0 <= port <= 65535:
+        raise ColabError("the OAuth callback port must be between 0 and 65535")
+    config, cache = _resolve_oauth_config(oauth_client, credentials_path)
+    _authorize_desktop(config, cache, open_browser=open_browser, port=port)
+    return cache
+
+
+def _authorize_desktop(
+    config: dict[str, Any], cache: Path, *, open_browser: bool = True, port: int = 0
+) -> Any:
+    try:
+        from google_auth_oauthlib.flow import InstalledAppFlow
+    except ImportError:
+        raise ColabError(
+            "Install Colab support with uv tool install './client[colab]' "
+            "or run from the full project with uv run --extra colab."
+        ) from None
+
+    try:
+        flow = InstalledAppFlow.from_client_config(
+            config, [COLAB_SCOPE], autogenerate_code_verifier=True
+        )
+        # Use form fields for both OAuth grants so HTTP secret proxies can substitute the secret.
+        flow.fetch_token = partial(flow.fetch_token, include_client_id=True, timeout=_HTTP_SECONDS)
+        prompt = "Opening Google OAuth authorization in your browser."
+        if not open_browser:
+            authorization_url = flow.authorization_url
+
+            def print_authorization_url(**kwargs: Any) -> tuple[str, str]:
+                url, state = authorization_url(**kwargs)
+                print(f"Open this URL in your browser to authorize Colab: {url}", flush=True)
+                return url, state
+
+            flow.authorization_url = print_authorization_url
+            prompt = None
+        with _quiet_oauth_logs():
+            credentials = flow.run_local_server(
+                host="127.0.0.1",
+                port=port,
+                open_browser=open_browser,
+                timeout_seconds=600,
+                authorization_prompt_message=prompt,
+                success_message="Google returned to Crux. Check your terminal for the result.",
+                prompt="consent",
+            )
+    except Exception as error:
+        raise ColabError(
+            f"Colab browser OAuth authorization failed ({type(error).__name__})"
+        ) from None
+    granted = credentials.granted_scopes or credentials.scopes or ()
+    if not credentials.refresh_token or COLAB_SCOPE not in granted:
+        raise ColabError("Google did not grant refreshable Colab authorization")
+    _save_credential(cache, credentials)
+    return credentials
+
+
+@contextmanager
+def open_colab_api(
+    oauth_client: Path | None = None, credentials_path: Path | None = None
+) -> Iterator[ColabAPI]:
+    config, cache = _resolve_oauth_config(oauth_client, credentials_path)
     try:
         import httpx
         from google.auth.exceptions import GoogleAuthError
         from google.auth.transport.requests import Request
         from google.oauth2.credentials import Credentials
-        from google_auth_oauthlib.flow import InstalledAppFlow
     except ImportError:
         raise ColabError(
             "install the Crux client with the colab extra to use the Colab API"
@@ -373,31 +448,10 @@ def open_colab_api(oauth_client: Path, credentials_path: Path | None = None) -> 
             credentials = Credentials.from_authorized_user_info(saved, scopes=[COLAB_SCOPE])
         except (AttributeError, TypeError, OSError, ValueError):
             raise ColabError(
-                "invalid cached Colab OAuth grant. Remove it or choose a new credentials path"
+                "invalid cached Colab OAuth grant. Run crux colab auth with the same options"
             ) from None
     else:
-        try:
-            flow = InstalledAppFlow.from_client_config(
-                config, [COLAB_SCOPE], autogenerate_code_verifier=True
-            )
-            # Use form fields for both OAuth grants so HTTP secret proxies can substitute the secret.
-            flow.fetch_token = partial(flow.fetch_token, include_client_id=True)
-            with _quiet_oauth_logs():
-                credentials = flow.run_local_server(
-                    host="127.0.0.1",
-                    port=0,
-                    timeout_seconds=180,
-                    authorization_prompt_message="Opening Google OAuth authorization in your browser.",
-                    prompt="consent",
-                )
-        except Exception as error:
-            raise ColabError(
-                f"Colab browser OAuth authorization failed ({type(error).__name__})"
-            ) from None
-        granted = credentials.granted_scopes or credentials.scopes or ()
-        if not credentials.refresh_token or COLAB_SCOPE not in granted:
-            raise ColabError("Google did not grant refreshable Colab authorization")
-        _save_credential(cache, credentials)
+        credentials = _authorize_desktop(config, cache)
 
     def access_token() -> str:
         if not credentials.valid:
@@ -412,7 +466,7 @@ def open_colab_api(oauth_client: Path, credentials_path: Path | None = None) -> 
                     credentials.refresh(refresh_request)
             except (GoogleAuthError, OSError):
                 raise ColabError(
-                    "could not refresh Colab OAuth authorization. Reauthorize the desktop app"
+                    "could not refresh Colab OAuth authorization. Run crux colab auth"
                 ) from None
             _save_credential(cache, credentials)
         if not credentials.token:
@@ -437,6 +491,30 @@ def _quiet_oauth_logs() -> Iterator[None]:
             logger.setLevel(level)
 
 
+def resolve_desktop_config(oauth_client: Path | None = None) -> dict[str, Any]:
+    """Load explicit Desktop OAuth JSON or build an in-memory config from the environment."""
+    if oauth_client is not None:
+        path = oauth_client.expanduser()
+        if not path.is_file():
+            raise ColabError(f"Google Desktop OAuth client JSON does not exist at {path}")
+        return _read_desktop_config(path)
+    client_id = os.environ.get(_CLIENT_ID_ENV, "")
+    client_secret = os.environ.get(_CLIENT_SECRET_ENV, "")
+    if not client_id.strip() or not client_secret.strip():
+        raise ColabError(
+            f"configure Google Desktop OAuth with --oauth-client or set both {_CLIENT_ID_ENV} "
+            f"and {_CLIENT_SECRET_ENV}"
+        )
+    return {
+        "installed": {
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "auth_uri": _DESKTOP_AUTH_URL,
+            "token_uri": _GOOGLE_TOKEN_URL,
+        }
+    }
+
+
 def _read_desktop_config(path: Path) -> dict[str, Any]:
     try:
         config = json.loads(path.read_text(encoding="utf-8"))
@@ -447,10 +525,10 @@ def _read_desktop_config(path: Path) -> dict[str, Any]:
         ):
             raise ValueError
         if installed["auth_uri"] not in {
-            "https://accounts.google.com/o/oauth2/auth",
+            _DESKTOP_AUTH_URL,
             "https://accounts.google.com/o/oauth2/v2/auth",
         } or installed["token_uri"] not in {
-            "https://oauth2.googleapis.com/token",
+            _GOOGLE_TOKEN_URL,
             "https://accounts.google.com/o/oauth2/token",
         }:
             raise ValueError

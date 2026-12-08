@@ -11,7 +11,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
-from crux_client import colab_api
+from crux_client import cli, colab_api
 from crux_client.colab_api import COLAB_SCOPE, Allocation, ColabAPI, ColabError, open_colab_api
 
 T4 = {"variant": "VARIANT_GPU", "accelerator": "T4", "shape": "SHAPE_STANDARD"}
@@ -255,8 +255,8 @@ def test_colab_auth_rejects_web_config_and_same_cache_file(tmp_path: Path) -> No
         pytest.fail("OAuth config must never be replaced by a user grant")
 
 
-def test_colab_auth_sends_pkce_exchange_and_refresh_secrets_as_form_fields(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_colab_auth_saves_grant_for_check_and_sends_secrets_as_form_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     flow_module = pytest.importorskip("google_auth_oauthlib.flow")
     request_module = pytest.importorskip("google.auth.transport.requests")
@@ -264,11 +264,15 @@ def test_colab_auth_sends_pkce_exchange_and_refresh_secrets_as_form_fields(
     pytest.importorskip("httpx")
     desktop = tmp_path / "oauth.json"
     config = _write_desktop(desktop)
+    monkeypatch.setenv("COLAB_OAUTH_CLIENT_ID", config["client_id"])
+    monkeypatch.setenv("COLAB_OAUTH_CLIENT_SECRET", config["client_secret"])
     cache = tmp_path / "auth" / "credentials.json"
 
     def sign_in(flow: Any, **settings: Any) -> Any:
-        assert settings["host"] == "127.0.0.1" and settings["port"] == 0
+        assert settings["host"] == "127.0.0.1" and settings["port"] == 53682
         assert settings["prompt"] == "consent"
+        assert not settings["open_browser"]
+        assert settings["authorization_prompt_message"] is None
         flow.redirect_uri = "http://127.0.0.1:53682/"
         authorization_url, _ = flow.authorization_url(prompt=settings["prompt"])
         authorization = parse_qs(urlsplit(authorization_url).query)
@@ -301,6 +305,14 @@ def test_colab_auth_sends_pkce_exchange_and_refresh_secrets_as_form_fields(
 
     monkeypatch.setattr(flow_module.InstalledAppFlow, "run_local_server", sign_in)
     monkeypatch.setattr(requests.Session, "send", exchange)
+    assert (
+        cli.main(["colab", "auth", "--no-browser", "--port", "53682", "--credentials", str(cache)])
+        == 0
+    )
+    output = capsys.readouterr().out
+    assert output.startswith("Open this URL in your browser to authorize Colab: https://")
+    assert output.endswith(f"Colab credentials saved to {cache}\n")
+    assert config["client_secret"] not in output
     with open_colab_api(desktop, cache) as api:
         assert api._access_token() == ACCESS_TOKEN
     saved = json.loads(cache.read_bytes())
@@ -327,6 +339,31 @@ def test_colab_auth_sends_pkce_exchange_and_refresh_secrets_as_form_fields(
         )
 
     monkeypatch.setattr(request_module.Request, "__call__", refresh)
-    with open_colab_api(desktop, cache) as api:
+    with open_colab_api(credentials_path=cache) as api:
         assert api._access_token() == "refreshed-test-access"
     assert json.loads(cache.read_bytes())["token"] == "refreshed-test-access"
+
+
+def test_colab_auth_keeps_previous_cache_on_failed_sign_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    flow_module = pytest.importorskip("google_auth_oauthlib.flow")
+    desktop = tmp_path / "oauth.json"
+    _write_desktop(desktop)
+    cache = tmp_path / "credentials.json"
+    cache.write_text("previous-grant", encoding="utf-8")
+
+    def fail_sign_in(_flow: Any, **settings: Any) -> Any:
+        assert settings["open_browser"] and settings["port"] == 0
+        raise RuntimeError("private authorization response")
+
+    monkeypatch.setattr(flow_module.InstalledAppFlow, "run_local_server", fail_sign_in)
+    assert (
+        cli.main(["colab", "auth", "--oauth-client", str(desktop), "--credentials", str(cache)])
+        == 1
+    )
+    output = capsys.readouterr()
+    assert "Colab browser OAuth authorization failed (RuntimeError)" in output.err
+    assert "private authorization response" not in output.err
+    assert output.out == ""
+    assert cache.read_text(encoding="utf-8") == "previous-grant"
