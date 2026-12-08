@@ -12,6 +12,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
@@ -379,6 +380,8 @@ def open_colab_api(oauth_client: Path, credentials_path: Path | None = None) -> 
             flow = InstalledAppFlow.from_client_config(
                 config, [COLAB_SCOPE], autogenerate_code_verifier=True
             )
+            # Use form fields for both OAuth grants so HTTP secret proxies can substitute the secret.
+            flow.fetch_token = partial(flow.fetch_token, include_client_id=True)
             with _quiet_oauth_logs():
                 credentials = flow.run_local_server(
                     host="127.0.0.1",

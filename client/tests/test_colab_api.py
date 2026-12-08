@@ -6,7 +6,9 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from crux_client import colab_api
@@ -253,37 +255,52 @@ def test_colab_auth_rejects_web_config_and_same_cache_file(tmp_path: Path) -> No
         pytest.fail("OAuth config must never be replaced by a user grant")
 
 
-def test_colab_auth_uses_pkce_loopback_and_refreshes_owner_cache(
+def test_colab_auth_sends_pkce_exchange_and_refresh_secrets_as_form_fields(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     flow_module = pytest.importorskip("google_auth_oauthlib.flow")
-    credentials_module = pytest.importorskip("google.oauth2.credentials")
+    request_module = pytest.importorskip("google.auth.transport.requests")
+    requests = pytest.importorskip("requests")
     pytest.importorskip("httpx")
     desktop = tmp_path / "oauth.json"
     config = _write_desktop(desktop)
     cache = tmp_path / "auth" / "credentials.json"
 
-    def flow_factory(client_config: dict[str, Any], scopes: list[str], **options: Any) -> Any:
-        assert client_config == {"installed": config}
-        assert scopes == [COLAB_SCOPE] and options["autogenerate_code_verifier"] is True
+    def sign_in(flow: Any, **settings: Any) -> Any:
+        assert settings["host"] == "127.0.0.1" and settings["port"] == 0
+        assert settings["prompt"] == "consent"
+        flow.redirect_uri = "http://127.0.0.1:53682/"
+        authorization_url, _ = flow.authorization_url(prompt=settings["prompt"])
+        authorization = parse_qs(urlsplit(authorization_url).query)
+        assert authorization["scope"] == [COLAB_SCOPE]
+        assert authorization["code_challenge_method"] == ["S256"]
+        assert authorization["code_challenge"]
+        flow.fetch_token(code="dummy-authorization-code")
+        return flow.credentials
 
-        class InstalledFlow:
-            @staticmethod
-            def run_local_server(**settings: Any) -> Any:
-                assert settings["host"] == "127.0.0.1" and settings["port"] == 0
-                assert settings["prompt"] == "consent"
-                return credentials_module.Credentials(
-                    ACCESS_TOKEN,
-                    refresh_token="mock-refresh-grant",
-                    client_id=config["client_id"],
-                    client_secret=config["client_secret"],
-                    token_uri=config["token_uri"],
-                    scopes=[COLAB_SCOPE],
-                )
+    def exchange(_session: Any, request: Any, **_options: Any) -> Any:
+        assert request.method == "POST" and request.url == config["token_uri"]
+        assert "Authorization" not in request.headers
+        fields = parse_qs(request.body)
+        assert fields["client_id"] == [config["client_id"]]
+        assert fields["client_secret"] == [config["client_secret"]]
+        assert fields["grant_type"] == ["authorization_code"]
+        assert fields["code_verifier"]
+        response = requests.Response()
+        response.request = request
+        response.status_code = 200
+        response._content = json.dumps(
+            {
+                "access_token": ACCESS_TOKEN,
+                "refresh_token": "mock-refresh-grant",
+                "token_type": "Bearer",
+                "expires_in": 3600,
+            }
+        ).encode()
+        return response
 
-        return InstalledFlow()
-
-    monkeypatch.setattr(flow_module.InstalledAppFlow, "from_client_config", flow_factory)
+    monkeypatch.setattr(flow_module.InstalledAppFlow, "run_local_server", sign_in)
+    monkeypatch.setattr(requests.Session, "send", exchange)
     with open_colab_api(desktop, cache) as api:
         assert api._access_token() == ACCESS_TOKEN
     saved = json.loads(cache.read_bytes())
@@ -292,12 +309,24 @@ def test_colab_auth_uses_pkce_loopback_and_refreshes_owner_cache(
     if os.name == "posix":
         assert cache.stat().st_mode & 0o077 == 0
 
-    def refresh(credentials: Any, request: Any) -> None:
-        assert credentials.refresh_token == "mock-refresh-grant"
-        assert callable(request)
-        credentials.token = "refreshed-test-access"
+    saved["expiry"] = "2000-01-01T00:00:00Z"
+    cache.write_text(json.dumps(saved), encoding="utf-8")
 
-    monkeypatch.setattr(credentials_module.Credentials, "refresh", refresh)
+    def refresh(
+        _request: Any, url: str, method: str, body: bytes, headers: dict, **_options: Any
+    ) -> Any:
+        assert method == "POST" and url == config["token_uri"]
+        assert "Authorization" not in headers
+        fields = parse_qs(body.decode())
+        assert fields["client_id"] == [config["client_id"]]
+        assert fields["client_secret"] == [config["client_secret"]]
+        assert fields["grant_type"] == ["refresh_token"]
+        assert fields["refresh_token"] == ["mock-refresh-grant"]
+        return SimpleNamespace(
+            status=200, data=b'{"access_token":"refreshed-test-access","expires_in":3600}'
+        )
+
+    monkeypatch.setattr(request_module.Request, "__call__", refresh)
     with open_colab_api(desktop, cache) as api:
         assert api._access_token() == "refreshed-test-access"
     assert json.loads(cache.read_bytes())["token"] == "refreshed-test-access"
