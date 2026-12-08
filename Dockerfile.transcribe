@@ -23,8 +23,9 @@ WORKDIR /opt/crux/app
 COPY . .
 
 ARG CRUX_SOURCE_REVISION
+ARG CRUX_TRANSCRIBE_DEVICE=cuda
 RUN test -n "$CRUX_SOURCE_REVISION" && chmod -R a+rX src runtime \
-    && UV_NO_CACHE=1 sh runtime/transcribe/bootstrap.sh
+    && UV_NO_CACHE=1 sh runtime/transcribe/bootstrap.sh "$CRUX_TRANSCRIBE_DEVICE"
 LABEL org.opencontainers.image.revision="$CRUX_SOURCE_REVISION"
 ENV CRUX_SOURCE_REVISION="$CRUX_SOURCE_REVISION" \
     CRUX_SPLEETER_PYTHON=/opt/crux/spleeter/bin/python \

@@ -33,11 +33,11 @@ uv run uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 
 ## Generate a DTX package from audio
 
-The `crux` client runs on Linux and Windows. Transcription runs in a `linux/amd64` Docker
-container with Spleeter four-stem separation and MuScriptor medium (CUDA, float32).
-Use an NVIDIA driver that supports CUDA 12.1 and the NVIDIA Container Toolkit on Linux.
-On Windows, use Docker Desktop with its WSL 2 backend and NVIDIA GPU support. On Linux,
-the Docker daemon must support bind mounts with the host user's UID and GID.
+The `crux` client runs on Linux and Windows. A `linux/amd64` Docker container runs
+Spleeter four-stem separation and MuScriptor medium in float32 on CUDA or CPU.
+For CUDA on Linux, use an NVIDIA driver that supports CUDA 12.1 and the NVIDIA
+Container Toolkit. For CUDA on Windows, use Docker Desktop with its WSL 2 backend
+and NVIDIA GPU support. On Linux, Docker bind mounts must preserve the host user's UID and GID.
 
 Build and tag an image from the Crux checkout using BuildKit.
 
@@ -58,6 +58,18 @@ name. Both verified model caches can be reused with `HF_TOKEN` unset.
 crux transcribe "song.m4a" --runtime docker --output "./out/song"
 ```
 
+To build the CPU image and launch both models on CPU, run these commands from the checkout.
+
+```sh
+docker buildx build --load --platform linux/amd64 -f Dockerfile.transcribe \
+  --build-arg CRUX_SOURCE_REVISION="$(git rev-parse HEAD)" \
+  --build-arg CRUX_TRANSCRIBE_DEVICE=cpu -t crux-transcribe:cpu .
+crux transcribe "song.m4a" --device cpu --output "./out/song"
+```
+
+The CPU image uses pinned CPU PyTorch and TensorFlow wheels with the same model
+checkpoints. Local CPU execution may take longer than CUDA, especially for long tracks.
+
 MP3 and M4A are supported. Supply `--bpm` to set a fixed tempo or allow the worker to
 estimate it from the mix. A failed estimate uses 120 BPM and records a warning. Use
 `--image` to select a specific local tag. A development checkout exposes the same
@@ -73,8 +85,9 @@ The persistent cache is under `${XDG_CACHE_HOME:-$HOME/.cache}/crux` on Linux or
 The worker verifies the downloaded files and uses temporary storage for Hugging Face staging.
 
 The Docker build and a compatible Colab worker can both run
-`sh runtime/transcribe/bootstrap.sh` to install the two Python environments from the
-committed locks. For a different writable prefix, set `CRUX_RUNTIME_ROOT` and point
+`sh runtime/transcribe/bootstrap.sh` for CUDA or `sh runtime/transcribe/bootstrap.sh cpu`
+for CPU. Both install the two Python environments from the committed pins.
+For a different writable prefix, set `CRUX_RUNTIME_ROOT` and point
 `CRUX_SPLEETER_PYTHON` at that prefix's `spleeter/bin/python`. The worker also needs
 FFmpeg, FFprobe, libsndfile and Node.js 22.
 

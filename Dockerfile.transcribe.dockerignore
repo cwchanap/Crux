@@ -11,6 +11,7 @@
 !runtime/
 !runtime/transcribe/
 !runtime/transcribe/bootstrap.sh
+!runtime/transcribe/cpu_requirements.py
 !runtime/muscriptor/
 !runtime/muscriptor/model.json
 !runtime/separators/

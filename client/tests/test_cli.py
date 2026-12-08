@@ -8,7 +8,13 @@ from pathlib import Path
 
 import pytest
 from crux_client import cli, docker
-from crux_client.contract import DEFAULT_IMAGE, JobSpec, hash_file, normalize_title
+from crux_client.contract import (
+    DEFAULT_CPU_IMAGE,
+    DEFAULT_IMAGE,
+    JobSpec,
+    hash_file,
+    normalize_title,
+)
 
 
 def test_cli_help_in_an_isolated_interpreter() -> None:
@@ -46,6 +52,24 @@ def test_transcribe_passes_the_job_with_original_source_identity(
     jobs[0].write(spec)
     assert b"\r\n" not in spec.read_bytes()
     assert JobSpec.read(spec) == jobs[0]
+    legacy_spec = jobs[0].to_dict()
+    del legacy_spec["device"]
+    assert JobSpec.from_dict(legacy_spec) == jobs[0]
+
+
+def test_cpu_transcription_uses_cpu_image_without_gpu_request(tmp_path, monkeypatch) -> None:
+    source = tmp_path / "song.mp3"
+    source.write_bytes(b"audio")
+    jobs = []
+    monkeypatch.setattr(cli, "run_docker", lambda job, *_: jobs.append(job))
+    assert (
+        cli.main(["transcribe", str(source), "--output", str(tmp_path / "out"), "--device", "cpu"])
+        == 0
+    )
+    job = jobs[0]
+    assert (job.device, job.image) == ("cpu", DEFAULT_CPU_IMAGE)
+    args = docker._create_args(job, source, tmp_path, tmp_path, tmp_path / "spec", "a" * 32)
+    assert "--gpus" not in args
 
 
 def test_nonempty_output_and_unsupported_source_are_rejected_before_docker(
@@ -90,6 +114,7 @@ def test_bind_arguments_and_token_forwarding(
     job = JobSpec("a" * 64, source.name, source.stem, None, DEFAULT_IMAGE)
     monkeypatch.setenv("HF_TOKEN", "secret-value")
     args = docker._create_args(job, source, tmp_path, tmp_path, tmp_path / "spec", "a" * 32)
+    assert args[args.index("--gpus") + 1] == "all"
     mount = args[args.index("--mount") + 1]
     assert next(csv.reader([mount])) == [
         "type=bind",
