@@ -132,6 +132,13 @@ jobs:
         working-directory: client/tests
         run: python -m pytest -q --cov=crux_client --cov-report=term-missing .
 
+      - name: Install the Colab extra
+        run: python -m pip install './client[colab]'
+
+      - name: Run simulated Colab client tests
+        working-directory: client/tests
+        run: python -m pytest -q -k colab .
+
   idm-runtime:
     if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
     runs-on: ubuntu-latest

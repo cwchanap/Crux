@@ -101,6 +101,40 @@ For a different writable prefix, set `CRUX_RUNTIME_ROOT` and point
 `CRUX_SPLEETER_PYTHON` at that prefix's `spleeter/bin/python`. The worker also needs
 FFmpeg, FFprobe, libsndfile and Node.js 22.
 
+### Check access to Google Colab
+
+`crux colab check` checks eligibility for a Colab T4 with standard memory, creates
+one disposable runtime, checks Jupyter execution and password input, and confirms
+release. Docker remains the available runtime for audio transcription.
+
+1. Enable the Colab API in a Google Cloud project and configure its OAuth consent
+   screen. For an external app in Testing, add the Google account that will run
+   Crux to the project's test users. Create a Desktop OAuth client and download
+   its JSON file. [Colab API](https://developers.google.com/colab/api/reference/rest)
+   · [Google desktop OAuth](https://developers.google.com/identity/protocols/oauth2/native-app)
+2. Install the optional Colab dependencies and run the check on Linux or Windows.
+   Use your own Desktop OAuth client file path.
+
+   ```sh
+   uv tool install './client[colab]'
+   crux colab check --oauth-client ./desktop-oauth.json
+   ```
+
+   From a full Crux checkout, use
+   `uv run --extra colab crux colab check --oauth-client ./desktop-oauth.json`.
+3. Sign in through the browser opened by the command and authorize Colab access.
+   Crux keeps the Google user credential on the host under
+   `${XDG_CONFIG_HOME:-$HOME/.config}/crux/colab-credentials.json` on Linux or
+   `%LOCALAPPDATA%\crux\colab-credentials.json` on Windows. Use `--credentials` to
+   select another local cache. Keep both OAuth files private.
+
+The check uses your account's Colab GPU capacity and can take several minutes while
+Google prepares the runtime. Crux reports the allocation identity before submitting
+the request and attempts to release its runtime after success, failure, or Ctrl-C.
+If Google does not confirm release, Crux reports the known identities and the
+authenticated cleanup step. The check generates its own dummy password for the
+Jupyter exchange.
+
 ## API Endpoints
 
 ### Upload Audio for Transcription

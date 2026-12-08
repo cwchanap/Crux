@@ -1,0 +1,222 @@
+"""Exercise the checkpoint's server-aware channels and secret handling."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+from collections import deque
+from contextlib import contextmanager
+from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+
+httpx = pytest.importorskip("httpx")
+pytest.importorskip("websockets.sync.client")
+jupyter = pytest.importorskip("crux_client.colab_jupyter")
+
+_SENTINEL = "crux-synthetic-password-sentinel"
+_PROXY_TOKEN = "crux-synthetic-proxy-token"
+_CONNECTION = SimpleNamespace(url="https://runtime.example/user/crux/", token=_PROXY_TOKEN)
+
+
+class FakeChannels:
+    def __init__(self, *, prompt=None, leak_history=False, omit_execute_reply=False):
+        self.frames = deque()
+        self.sent = []
+        self.prompt = prompt or {"prompt": "Crux checkpoint password: ", "password": True}
+        self.leak_history = leak_history
+        self.omit_execute_reply = omit_execute_reply
+        self.secret_request = None
+
+    def send(self, frame):
+        message = json.loads(frame)
+        self.sent.append(message)
+        request = message["header"]
+        content = message["content"]
+        match request["msg_type"]:
+            case "kernel_info_request":
+                self.reply(request, "shell", "kernel_info_reply", {"status": "ok"}, binary=True)
+            case "execute_request":
+                if content["allow_stdin"]:
+                    self.secret_request = request
+                    self.reply({"msg_id": "unrelated"}, "stdin", "input_request", self.prompt)
+                    self.reply(request, "stdin", "input_request", self.prompt)
+                else:
+                    self.complete(request, "42", idle_first=True)
+            case "input_reply":
+                assert self.secret_request is not None
+                digest = hashlib.sha256(content["value"].encode()).hexdigest()
+                self.complete(self.secret_request, repr(digest), idle_first=False)
+            case "history_request":
+                history = [[1, 1, ["input", _SENTINEL]]] if self.leak_history else []
+                self.reply(request, "shell", "history_reply", {"status": "ok", "history": history})
+            case other:
+                pytest.fail(f"unexpected request type {other}")
+
+    def complete(self, request, result, *, idle_first):
+        reply = {
+            "status": "ok",
+            "user_expressions": {"probe": {"status": "ok", "data": {"text/plain": result}}},
+        }
+        if idle_first:
+            self.reply(request, "iopub", "status", {"execution_state": "idle"})
+        if not self.omit_execute_reply:
+            self.reply(request, "shell", "execute_reply", reply)
+        if not idle_first:
+            self.reply(request, "iopub", "status", {"execution_state": "idle"})
+
+    def reply(self, parent, channel, msg_type, content, *, binary=False):
+        payload = json.dumps(
+            {
+                "parent_header": parent,
+                "header": {"msg_type": msg_type, "msg_id": f"server-{msg_type}"},
+                "content": content,
+                "channel": channel,
+            }
+        )
+        if binary:
+            data = payload.encode()
+            payload = bytes.fromhex("000000020000000c") + (12 + len(data)).to_bytes(4, "big")
+            payload += data + b"buffer"
+        self.frames.append(payload)
+
+    def recv(self, *, timeout):
+        assert timeout > 0
+        if not self.frames:
+            raise TimeoutError
+        return self.frames.popleft()
+
+
+@pytest.fixture
+def setup_transport(monkeypatch):
+    http_client = httpx.Client
+
+    def setup(channels, *, delete_status=204, interrupt=False):
+        seen = []
+
+        def handle(request):
+            seen.append(request)
+            assert request.headers["X-Colab-Runtime-Proxy-Token"] == _PROXY_TOKEN
+            assert request.url.query == b""
+            if request.method == "POST":
+                assert json.loads(request.content) == {"name": "python3"}
+                return httpx.Response(201, json={"id": "owned-kernel"})
+            return httpx.Response(delete_status)
+
+        @contextmanager
+        def connect(url, **options):
+            parts = urlsplit(url)
+            assert (parts.scheme, parts.netloc, parts.path) == (
+                "wss",
+                "runtime.example",
+                "/user/crux/api/kernels/owned-kernel/channels",
+            )
+            (session_id,) = parse_qs(parts.query)["session_id"]
+            assert set(parse_qs(parts.query)) == {"session_id"}
+            assert options["additional_headers"] == {"X-Colab-Runtime-Proxy-Token": _PROXY_TOKEN}
+            assert options["logger"].disabled
+            if interrupt:
+                raise KeyboardInterrupt
+            yield channels
+            assert {message["header"]["session"] for message in channels.sent} == {session_id}
+
+        monkeypatch.setattr(
+            jupyter.httpx,
+            "Client",
+            lambda **kw: http_client(transport=httpx.MockTransport(handle), **kw),
+        )
+        monkeypatch.setattr(jupyter, "connect", connect)
+        monkeypatch.setattr(jupyter.secrets, "token_urlsafe", lambda size: _SENTINEL)
+        return seen
+
+    return setup
+
+
+def assert_owned_kernel_cleanup(requests):
+    assert [(request.method, request.url.path) for request in requests] == [
+        ("POST", "/user/crux/api/kernels"),
+        ("DELETE", "/user/crux/api/kernels/owned-kernel"),
+    ]
+
+
+def test_probe_uses_private_stdin_and_no_protocol_logging(setup_transport, caplog, capsys):
+    channels = FakeChannels()
+    requests = setup_transport(channels)
+    with caplog.at_level(logging.DEBUG):
+        assert jupyter.probe_jupyter(_CONNECTION) is None
+    assert_owned_kernel_cleanup(requests)
+
+    types = [message["header"]["msg_type"] for message in channels.sent]
+    assert types == [
+        "kernel_info_request",
+        "execute_request",
+        "execute_request",
+        "input_reply",
+        "history_request",
+    ]
+    assert not channels.sent[1]["content"]["allow_stdin"]
+    assert channels.sent[2]["content"]["allow_stdin"]
+    for message in channels.sent[1:3]:
+        assert message["content"]["store_history"] is False
+        assert message["content"]["silent"] is True
+
+    private_reply = channels.sent[3]
+    assert private_reply["channel"] == "stdin"
+    assert private_reply["parent_header"]["msg_id"] == "server-input_request"
+    assert private_reply["content"] == {"value": _SENTINEL}
+    assert all(
+        _SENTINEL not in json.dumps(message)
+        for message in channels.sent
+        if message is not private_reply
+    )
+    assert channels.sent[4]["content"]["output"] is True
+    logged = caplog.text + "".join(capsys.readouterr())
+    assert _SENTINEL not in logged
+    assert _PROXY_TOKEN not in logged
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        {"prompt": "Crux checkpoint password: ", "password": False},
+        {"prompt": "Different password: ", "password": True},
+    ],
+)
+def test_probe_rejects_unapproved_stdin_and_deletes_kernel(setup_transport, prompt):
+    channels = FakeChannels(prompt=prompt)
+    requests = setup_transport(channels)
+    with pytest.raises(jupyter.JupyterProbeError, match="unexpected stdin"):
+        jupyter.probe_jupyter(_CONNECTION)
+    assert_owned_kernel_cleanup(requests)
+    assert all(_SENTINEL not in json.dumps(message) for message in channels.sent)
+
+
+def test_probe_detects_exposed_history_without_repeating_secret(setup_transport, caplog):
+    requests = setup_transport(FakeChannels(leak_history=True))
+    with pytest.raises(jupyter.JupyterProbeError, match="exposed the private stdin") as error:
+        jupyter.probe_jupyter(_CONNECTION)
+    assert _SENTINEL not in str(error.value) + caplog.text
+    assert_owned_kernel_cleanup(requests)
+
+
+def test_probe_does_not_treat_idle_as_success(setup_transport):
+    requests = setup_transport(FakeChannels(omit_execute_reply=True))
+    with pytest.raises(jupyter.JupyterProbeError, match="timed out"):
+        jupyter.probe_jupyter(_CONNECTION)
+    assert_owned_kernel_cleanup(requests)
+
+
+def test_probe_deletes_owned_kernel_after_ctrl_c(setup_transport):
+    requests = setup_transport(FakeChannels(), interrupt=True)
+    with pytest.raises(KeyboardInterrupt):
+        jupyter.probe_jupyter(_CONNECTION)
+    assert_owned_kernel_cleanup(requests)
+
+
+def test_probe_requires_confirmation_of_kernel_cleanup(setup_transport):
+    requests = setup_transport(FakeChannels(), delete_status=404)
+    with pytest.raises(jupyter.JupyterProbeError, match="cleanup could not be confirmed"):
+        jupyter.probe_jupyter(_CONNECTION)
+    assert_owned_kernel_cleanup(requests)
