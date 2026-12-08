@@ -1,9 +1,16 @@
 [project]
 name = "crux-client"
 version = "0.1.0"
-description = "Standalone Docker client for Crux audio transcription"
+description = "Standalone client for Crux audio transcription"
 requires-python = ">=3.12"
 dependencies = []
+
+[project.optional-dependencies]
+colab = [
+    "google-auth-oauthlib>=1.2.2,<2",
+    "httpx>=0.28,<1",
+    "websockets>=15,<17",
+]
 
 [project.scripts]
 crux = "crux_client.cli:main"

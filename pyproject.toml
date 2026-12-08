@@ -41,6 +41,7 @@ r2 = [
 ]
 muscriptor = ["muscriptor==0.3.0"]
 mlflow = ["mlflow-skinny>=3.16,<4"]
+colab = ["crux-client[colab]"]
 
 [project.scripts]
 convert-checkpoint = "src.cli.convert:main"

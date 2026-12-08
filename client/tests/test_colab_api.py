@@ -1,0 +1,303 @@
+from __future__ import annotations
+
+import json
+import os
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+import pytest
+from crux_client import colab_api
+from crux_client.colab_api import COLAB_SCOPE, Allocation, ColabAPI, ColabError, open_colab_api
+
+T4 = {"variant": "VARIANT_GPU", "accelerator": "T4", "shape": "SHAPE_STANDARD"}
+OPERATION = "operations/checkpoint-123"
+PROXY_TOKEN = "dummy-proxy-credential"
+ACCESS_TOKEN = "dummy-access-credential"
+
+
+@dataclass
+class Response:
+    payload: dict[str, Any]
+    status_code: int = 200
+    content: bytes = b"{...}"
+
+    def json(self) -> dict[str, Any]:
+        return self.payload
+
+
+class HTTP:
+    def __init__(self, *responses: Response | BaseException) -> None:
+        self.responses = iter(responses)
+        self.calls: list[tuple[str, str, dict[str, Any]]] = []
+
+    def request(self, method: str, url: str, **options: Any) -> Response:
+        self.calls.append((method, url, options))
+        assert url.startswith("https://colaboratory.googleapis.com/")
+        assert options["headers"] == {"Authorization": f"Bearer {ACCESS_TOKEN}"}
+        response = next(self.responses)
+        if isinstance(response, BaseException):
+            raise response
+        return response
+
+
+def _client(*responses: Response | BaseException) -> tuple[ColabAPI, HTTP]:
+    http = HTTP(*responses)
+    return ColabAPI(http, lambda: ACCESS_TOKEN, transport_error=OSError), http
+
+
+def _runtime(allocation: Allocation) -> Response:
+    return Response(
+        {
+            "name": allocation.runtime_name,
+            "connectionInfo": {
+                "url": "https://runtime.example.invalid/runtimes/ephemeral/",
+                "token": PROXY_TOKEN,
+                "expireTime": (datetime.now(timezone.utc) + timedelta(minutes=50)).isoformat(),
+            },
+        }
+    )
+
+
+def _finished(allocation: Allocation) -> Response:
+    return Response(
+        {"name": OPERATION, "done": True, "response": {"name": allocation.runtime_name}}
+    )
+
+
+@pytest.fixture
+def fast_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = 0.0
+
+    class Clock:
+        @staticmethod
+        def monotonic() -> float:
+            return now
+
+        @staticmethod
+        def sleep(seconds: float) -> None:
+            nonlocal now
+            now += seconds
+
+    monkeypatch.setattr(colab_api, "time", Clock())
+
+
+@pytest.mark.parametrize(
+    "specs",
+    [
+        [],
+        [{"eligible": True, "key": {**T4, "shape": "SHAPE_HIGHMEM"}}],
+        [{"eligible": False, "key": T4}],
+    ],
+)
+def test_colab_never_upgrades_an_unavailable_t4_standard_spec(specs: list[dict[str, Any]]) -> None:
+    api, http = _client(Response({"runtimeSpecs": specs}))
+    with pytest.raises(ColabError, match="T4 standard memory is unavailable"):
+        api.eligible_runtime_spec()
+    assert [method for method, _, _ in http.calls] == ["GET"]
+
+
+@pytest.mark.usefixtures("fast_clock")
+def test_colab_replays_same_create_identity_and_uses_public_routes() -> None:
+    allocation = Allocation.new(T4)
+    api, http = _client(
+        Response({"runtimeSpecs": [{"key": T4, "eligible": True}]}),
+        OSError("dummy lost create response"),
+        Response({"name": OPERATION}),
+        _finished(allocation),
+        _runtime(allocation),
+        _runtime(allocation),
+        Response({}, 204, b""),
+    )
+    assert api.eligible_runtime_spec() == T4
+    connection = api.allocate(allocation)
+    assert connection.token == PROXY_TOKEN
+    assert connection.url.startswith("https://runtime.example.invalid")
+    assert connection.url not in repr(connection) and PROXY_TOKEN not in repr(connection)
+    assert api.connection_info(allocation).token == PROXY_TOKEN
+    assert api.release(allocation) is True
+    assert api.release(allocation) is True
+
+    requests = http.calls
+    assert [method + " " + url.split(".com", 1)[1] for method, url, _ in requests] == [
+        "GET /v1beta/runtimespecs",
+        "POST /v1beta/runtimes",
+        "POST /v1beta/runtimes",
+        f"GET /v1/{OPERATION}",
+        f"GET /v1beta/{allocation.runtime_name}",
+        f"GET /v1beta/{allocation.runtime_name}",
+        f"DELETE /v1beta/{allocation.runtime_name}",
+    ]
+    assert requests[1] == requests[2]
+    assert requests[1][2]["params"] == {
+        "runtimeId": allocation.runtime_name.split("/")[1],
+        "requestId": allocation.request_id,
+    }
+    assert uuid.UUID(allocation.request_id).version == 4
+    assert requests[1][2]["json"] == {"runtimeSpec": T4}
+    assert requests[-1][2]["params"] == {"allowMissing": "true"}
+
+
+@pytest.mark.usefixtures("fast_clock")
+def test_colab_ctrl_c_waits_for_create_operation_before_deleting() -> None:
+    allocation = Allocation.new(T4)
+    api, http = _client(
+        Response({"name": OPERATION}),
+        KeyboardInterrupt(),
+        Response({}, 404),
+        _finished(allocation),
+        Response({}, 204, b""),
+    )
+    with pytest.raises(KeyboardInterrupt):
+        api.allocate(allocation)
+    assert api.release(allocation) is True
+    assert [method for method, _, _ in http.calls] == ["POST", "GET", "GET", "GET", "DELETE"]
+
+
+@pytest.mark.usefixtures("fast_clock")
+def test_colab_recovers_lost_create_response_with_the_same_ids() -> None:
+    allocation = Allocation.new(T4)
+    api, http = _client(
+        OSError(),
+        OSError(),
+        OSError(),
+        Response({"name": OPERATION}),
+        _finished(allocation),
+        Response({}),
+    )
+    with pytest.raises(ColabError, match="network request failed"):
+        api.allocate(allocation)
+    assert api.release(allocation) is True
+    assert http.calls[:4] == [http.calls[0]] * 4
+    assert [method for method, _, _ in http.calls[4:]] == ["GET", "DELETE"]
+
+
+def test_colab_explains_api_access_errors_without_provider_messages() -> None:
+    payload = {
+        "error": {
+            "code": 403,
+            "status": "PERMISSION_DENIED",
+            "details": [{"reason": "SERVICE_DISABLED"}],
+            "message": ACCESS_TOKEN,
+        }
+    }
+    api, _ = _client(Response(payload, 403))
+    with pytest.raises(ColabError, match="enable the Colab API") as caught:
+        api.eligible_runtime_spec()
+    assert "HTTP 403" in str(caught.value)
+    assert ACCESS_TOKEN not in str(caught.value)
+
+
+@pytest.mark.usefixtures("fast_clock")
+def test_colab_reports_unconfirmed_cleanup_when_create_never_finishes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(colab_api, "_CLEANUP_SECONDS", 1)
+    allocation = Allocation.new(T4)
+    api, http = _client(Response({"name": OPERATION}), KeyboardInterrupt(), Response({}, 404))
+    with pytest.raises(KeyboardInterrupt):
+        api.allocate(allocation)
+    with pytest.raises(ColabError, match="release unconfirmed") as caught:
+        api.release(allocation)
+    message = str(caught.value)
+    assert allocation.runtime_name in message and allocation.request_id in message
+    assert f"GET /v1/{OPERATION}" in message
+    assert f"DELETE /v1beta/{allocation.runtime_name}?allowMissing=true" in message
+    assert "Bearer" not in message and ACCESS_TOKEN not in message
+    assert [method for method, _, _ in http.calls] == ["POST", "GET", "GET"]
+
+
+def test_colab_cannot_delete_a_conflicting_or_unowned_runtime() -> None:
+    allocation = Allocation.new(T4)
+    api, http = _client(Response({"done": True, "error": {"code": 6, "message": PROXY_TOKEN}}))
+    with pytest.raises(ColabError, match="already exists") as caught:
+        api.allocate(allocation)
+    assert PROXY_TOKEN not in str(caught.value)
+    other_api, _ = _client()
+    with pytest.raises(ColabError, match="does not own"):
+        other_api.release(allocation)
+    assert api.release(allocation) is False
+    assert api.release(Allocation.new(T4)) is False
+    assert [method for method, _, _ in http.calls] == ["POST"]
+
+
+def test_colab_ctrl_c_during_cleanup_reports_manual_release() -> None:
+    allocation = Allocation.new(T4)
+    api, _ = _client(_finished(allocation), _runtime(allocation), KeyboardInterrupt())
+    api.allocate(allocation)
+    with pytest.raises(ColabError, match="release was interrupted") as caught:
+        api.release(allocation)
+    assert allocation.runtime_name in str(caught.value)
+
+
+def _write_desktop(path: Path) -> dict[str, str]:
+    config = {
+        "client_id": "test-client.apps.googleusercontent.com",
+        "client_secret": "test-desktop-secret",
+        "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+        "token_uri": "https://oauth2.googleapis.com/token",
+    }
+    path.write_text(json.dumps({"installed": config}), encoding="utf-8")
+    return config
+
+
+def test_colab_auth_rejects_web_config_and_same_cache_file(tmp_path: Path) -> None:
+    path = tmp_path / "oauth.json"
+    path.write_text('{"web": {}}', encoding="utf-8")
+    with pytest.raises(ColabError, match="Desktop OAuth client JSON"), open_colab_api(path):
+        pytest.fail("web app OAuth is outside the desktop setup")
+    _write_desktop(path)
+    with pytest.raises(ColabError, match="must be different files"), open_colab_api(path, path):
+        pytest.fail("OAuth config must never be replaced by a user grant")
+
+
+def test_colab_auth_uses_pkce_loopback_and_refreshes_owner_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    flow_module = pytest.importorskip("google_auth_oauthlib.flow")
+    credentials_module = pytest.importorskip("google.oauth2.credentials")
+    pytest.importorskip("httpx")
+    desktop = tmp_path / "oauth.json"
+    config = _write_desktop(desktop)
+    cache = tmp_path / "auth" / "credentials.json"
+
+    def flow_factory(client_config: dict[str, Any], scopes: list[str], **options: Any) -> Any:
+        assert client_config == {"installed": config}
+        assert scopes == [COLAB_SCOPE] and options["autogenerate_code_verifier"] is True
+
+        class InstalledFlow:
+            @staticmethod
+            def run_local_server(**settings: Any) -> Any:
+                assert settings["host"] == "127.0.0.1" and settings["port"] == 0
+                assert settings["prompt"] == "consent"
+                return credentials_module.Credentials(
+                    ACCESS_TOKEN,
+                    refresh_token="mock-refresh-grant",
+                    client_id=config["client_id"],
+                    client_secret=config["client_secret"],
+                    token_uri=config["token_uri"],
+                    scopes=[COLAB_SCOPE],
+                )
+
+        return InstalledFlow()
+
+    monkeypatch.setattr(flow_module.InstalledAppFlow, "from_client_config", flow_factory)
+    with open_colab_api(desktop, cache) as api:
+        assert api._access_token() == ACCESS_TOKEN
+    saved = json.loads(cache.read_bytes())
+    assert saved["refresh_token"] == "mock-refresh-grant"
+    assert "client_secret" not in saved
+    if os.name == "posix":
+        assert cache.stat().st_mode & 0o077 == 0
+
+    def refresh(credentials: Any, request: Any) -> None:
+        assert credentials.refresh_token == "mock-refresh-grant"
+        assert callable(request)
+        credentials.token = "refreshed-test-access"
+
+    monkeypatch.setattr(credentials_module.Credentials, "refresh", refresh)
+    with open_colab_api(desktop, cache) as api:
+        assert api._access_token() == "refreshed-test-access"
+    assert json.loads(cache.read_bytes())["token"] == "refreshed-test-access"

@@ -40,6 +40,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.print_help(sys.stderr)
         return 2
     options = parser.parse_args(arguments)
+    if options.command == "colab":
+        return _run_colab_check(options)
+
     try:
         input_path = options.input
         source_suffix(input_path.name)
@@ -72,6 +75,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     return 0
 
 
+def _run_colab_check(options: argparse.Namespace) -> int:
+    from crux_client.colab_check import run_checkpoint
+
+    try:
+        run_checkpoint(options.oauth_client, options.credentials)
+    except KeyboardInterrupt:
+        print("crux: Colab runtime check cancelled", file=sys.stderr)
+        return 130
+    except (OSError, RuntimeError, ValueError) as error:
+        print(f"crux: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def _has_full_project() -> bool:
     try:
         metadata.distribution("drum-transcription-api")
@@ -93,7 +110,19 @@ def _argument_parser() -> argparse.ArgumentParser:
         description="Crux command-line tools.",
         epilog="Full project commands: benchmark, convert." if _has_full_project() else None,
     )
-    commands = parser.add_subparsers(required=True)
+    commands = parser.add_subparsers(dest="command", required=True)
+    colab = commands.add_parser("colab", help="Check access to a disposable Colab runtime.")
+    colab_commands = colab.add_subparsers(required=True)
+    check = colab_commands.add_parser(
+        "check", help="Run and release a disposable Colab T4 runtime."
+    )
+    check.add_argument(
+        "--oauth-client", type=Path, required=True, help="Google Desktop OAuth client JSON"
+    )
+    check.add_argument(
+        "--credentials", type=Path, help="override the local Google credential cache"
+    )
+
     transcribe = commands.add_parser(
         "transcribe", help="Generate a playable DTX package from MP3 or M4A audio."
     )
