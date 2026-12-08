@@ -101,32 +101,55 @@ For a different writable prefix, set `CRUX_RUNTIME_ROOT` and point
 `CRUX_SPLEETER_PYTHON` at that prefix's `spleeter/bin/python`. The worker also needs
 FFmpeg, FFprobe, libsndfile and Node.js 22.
 
-### Check access to Google Colab
-
-`crux colab check` checks eligibility for a Colab T4 with standard memory, creates
-one disposable runtime, checks Jupyter execution and password input, and confirms
-release. Docker remains the available runtime for audio transcription.
+### Authorize Google Colab
 
 1. Enable the Colab API in a Google Cloud project and configure its OAuth consent
    screen. For an external app in Testing, add the Google account that will run
    Crux to the project's test users. Create a Desktop OAuth client and download
    its JSON file. [Colab API](https://developers.google.com/colab/api/reference/rest)
    · [Google desktop OAuth](https://developers.google.com/identity/protocols/oauth2/native-app)
-2. Install the optional Colab dependencies and run the check on Linux or Windows.
-   Use your own Desktop OAuth client file path.
+2. Install the optional Colab dependencies and start authorization. Use your own
+   Desktop OAuth client file path.
 
    ```sh
    uv tool install './client[colab]'
-   crux colab check --oauth-client ./desktop-oauth.json
+   crux colab auth --oauth-client ./desktop-oauth.json
    ```
 
    From a full Crux checkout, use
-   `uv run --extra colab crux colab check --oauth-client ./desktop-oauth.json`.
-3. Sign in through the browser opened by the command and authorize Colab access.
-   Crux keeps the Google user credential on the host under
-   `${XDG_CONFIG_HOME:-$HOME/.config}/crux/colab-credentials.json` on Linux or
-   `%LOCALAPPDATA%\crux\colab-credentials.json` on Windows. Use `--credentials` to
-   select another local cache. Keep both OAuth files private.
+   `uv run --extra colab crux colab auth --oauth-client ./desktop-oauth.json`.
+   You can also set `COLAB_OAUTH_CLIENT_ID` and `COLAB_OAUTH_CLIENT_SECRET` in the
+   CLI's environment using values from the same Desktop client and run `crux colab auth`.
+   When supplied, `--oauth-client` takes precedence.
+3. Sign in through the browser opened by Crux and grant Colab access. Google sends
+   the browser back to the CLI through a loopback address. Authorization uses no
+   Colab runtime or GPU capacity.
+
+Use `crux colab auth --no-browser` to print the sign-in URL and open it in your
+browser manually. If the CLI runs on another machine, use
+`crux colab auth --no-browser --port 8765` and forward local port `8765` from
+your browser's machine to `127.0.0.1:8765` on the CLI host.
+
+After authorization, Crux prints the path to the credential cache on the host
+running the CLI. The default is `${XDG_CONFIG_HOME:-$HOME/.config}/crux/colab-credentials.json`
+on Linux and macOS or `%LOCALAPPDATA%\crux\colab-credentials.json` on Windows. Use
+`--credentials` to select a different cache. Each `auth` run requests a fresh
+authorization and replaces the cache only on success. Keep both OAuth files private.
+
+### Check access to a Colab runtime
+
+Use the same Desktop OAuth client and credentials cache as `auth`.
+
+```sh
+crux colab check --oauth-client ./desktop-oauth.json
+```
+
+With both OAuth environment variables set, run `crux colab check`. If the cache
+is missing, `check` can also open the browser for authorization.
+
+`check` verifies eligibility for a Colab T4 with standard memory, creates one
+disposable runtime, checks Jupyter execution and password input, and confirms
+release. Docker remains the available runtime for audio transcription.
 
 The check uses your account's Colab GPU capacity and can take several minutes while
 Google prepares the runtime. Crux reports the allocation identity before submitting

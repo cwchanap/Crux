@@ -9,7 +9,7 @@ from unittest.mock import Mock
 
 import pytest
 from crux_client import cli, colab_check
-from crux_client.colab_api import Allocation, ColabError
+from crux_client.colab_api import Allocation, ColabError, open_colab_api
 
 
 @pytest.fixture()
@@ -37,29 +37,33 @@ def test_colab_help_leaves_optional_imports_unloaded() -> None:
 import sys
 from crux_client.cli import main
 try:
-    main(["colab", "check", "--help"])
+    main(["colab", "auth", "--help"])
 except SystemExit as error:
     assert error.code == 0
 else:
     raise AssertionError("argparse should exit after help")
-assert not {"google_auth_oauthlib", "httpx", "websockets", "crux_client.colab_check"} & set(sys.modules)
+assert not {"google_auth_oauthlib", "httpx", "websockets", "crux_client.colab_api"} & set(sys.modules)
 """
     result = subprocess.run(
         [sys.executable, "-I", "-c", code], check=True, capture_output=True, text=True
     )
     assert "--oauth-client" in result.stdout
+    assert "--no-browser" in result.stdout
 
 
-def test_colab_check_rejects_missing_credentials_before_opening_api(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+def test_colab_check_rejects_missing_client_json_before_allocating(
+    checkpoint: tuple[Path, Mock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    open_api = Mock()
-    monkeypatch.setattr(colab_check, "open_colab_api", open_api)
+    json_path, _, probe = checkpoint
+    json_path.unlink()
+    monkeypatch.setattr(colab_check, "open_colab_api", open_colab_api)
 
-    assert cli.main(["colab", "check", "--oauth-client", str(tmp_path / "missing.json")]) == 1
+    assert cli.main(["colab", "check", "--oauth-client", str(json_path)]) == 1
 
     assert "Google Desktop OAuth client JSON does not exist" in capsys.readouterr().err
-    open_api.assert_not_called()
+    probe.assert_not_called()
 
 
 def test_colab_check_rejects_missing_extra_before_opening_api(

@@ -9,18 +9,12 @@ from pathlib import Path
 from crux_client.colab_api import Allocation, ColabError, open_colab_api
 
 
-def run_checkpoint(oauth_client: Path, credentials_path: Path | None = None) -> None:
-    oauth_client = oauth_client.expanduser()
-    if not oauth_client.is_file():
-        raise ValueError(f"Google Desktop OAuth client JSON does not exist at {oauth_client}")
+def run_checkpoint(oauth_client: Path | None = None, credentials_path: Path | None = None) -> None:
     if any(find_spec(name) is None for name in ("google_auth_oauthlib", "httpx", "websockets")):
         raise ColabError(
             "Install Colab support with uv tool install './client[colab]' "
             "or run from the full project with uv run --extra colab."
         )
-    if credentials_path is not None:
-        credentials_path = credentials_path.expanduser()
-
     from crux_client.colab_jupyter import probe_jupyter
 
     with open_colab_api(oauth_client, credentials_path) as api:

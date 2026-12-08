@@ -41,7 +41,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     options = parser.parse_args(arguments)
     if options.command == "colab":
-        return _run_colab_check(options)
+        return _run_colab(options)
 
     try:
         input_path = options.input
@@ -75,13 +75,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     return 0
 
 
-def _run_colab_check(options: argparse.Namespace) -> int:
-    from crux_client.colab_check import run_checkpoint
-
+def _run_colab(options: argparse.Namespace) -> int:
     try:
-        run_checkpoint(options.oauth_client, options.credentials)
+        if options.colab_command == "auth":
+            from crux_client.colab_api import authorize_colab
+
+            cache = authorize_colab(
+                options.oauth_client,
+                options.credentials,
+                open_browser=not options.no_browser,
+                port=options.port,
+            )
+            print(f"Colab credentials saved to {cache}")
+        else:
+            from crux_client.colab_check import run_checkpoint
+
+            run_checkpoint(options.oauth_client, options.credentials)
     except KeyboardInterrupt:
-        print("crux: Colab runtime check cancelled", file=sys.stderr)
+        action = "authorization" if options.colab_command == "auth" else "runtime check"
+        print(f"crux: Colab {action} cancelled", file=sys.stderr)
         return 130
     except (OSError, RuntimeError, ValueError) as error:
         print(f"crux: {error}", file=sys.stderr)
@@ -111,17 +123,29 @@ def _argument_parser() -> argparse.ArgumentParser:
         epilog="Full project commands: benchmark, convert." if _has_full_project() else None,
     )
     commands = parser.add_subparsers(dest="command", required=True)
-    colab = commands.add_parser("colab", help="Check access to a disposable Colab runtime.")
-    colab_commands = colab.add_subparsers(required=True)
+    colab = commands.add_parser("colab", help="Sign in to Colab and check runtime access.")
+    colab_commands = colab.add_subparsers(dest="colab_command", required=True)
+    auth = colab_commands.add_parser("auth", help="Sign in with Google and save Colab credentials.")
+    auth.add_argument("--no-browser", action="store_true", help="print the Google sign-in URL")
+    auth.add_argument(
+        "--port",
+        type=int,
+        default=0,
+        help="local OAuth callback port (default: choose a free port)",
+    )
     check = colab_commands.add_parser(
         "check", help="Run and release a disposable Colab T4 runtime."
     )
-    check.add_argument(
-        "--oauth-client", type=Path, required=True, help="Google Desktop OAuth client JSON"
-    )
-    check.add_argument(
-        "--credentials", type=Path, help="override the local Google credential cache"
-    )
+    for colab_command in (auth, check):
+        colab_command.add_argument(
+            "--oauth-client",
+            type=Path,
+            help="Google Desktop OAuth client JSON (default: COLAB_OAUTH_CLIENT_ID and "
+            "COLAB_OAUTH_CLIENT_SECRET)",
+        )
+        colab_command.add_argument(
+            "--credentials", type=Path, help="override the local Google credential cache"
+        )
 
     transcribe = commands.add_parser(
         "transcribe", help="Generate a playable DTX package from MP3 or M4A audio."
