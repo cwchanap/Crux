@@ -32,23 +32,31 @@ def checkpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, M
     return json_path, api, probe
 
 
-def test_colab_help_leaves_optional_imports_unloaded() -> None:
+@pytest.mark.parametrize("command", ["auth", "check"])
+def test_colab_help_leaves_optional_imports_unloaded(command: str) -> None:
     code = """
 import sys
+sys.path.insert(0, sys.argv[1])
 from crux_client.cli import main
 try:
-    main(["colab", "auth", "--help"])
+    main(["colab", sys.argv[2], "--help"])
 except SystemExit as error:
     assert error.code == 0
 else:
     raise AssertionError("argparse should exit after help")
-assert not {"google_auth_oauthlib", "httpx", "websockets", "crux_client.colab_api"} & set(sys.modules)
+optional = {"google_auth_oauthlib", "httpx", "websockets", "crux_client.colab_api", "crux_client.colab_check"}
+assert not optional & set(sys.modules)
 """
+    source_root = Path(cli.__file__).resolve().parents[1]
     result = subprocess.run(
-        [sys.executable, "-I", "-c", code], check=True, capture_output=True, text=True
+        [sys.executable, "-I", "-c", code, str(source_root), command],
+        check=True,
+        capture_output=True,
+        text=True,
     )
     assert "--oauth-client" in result.stdout
-    assert "--no-browser" in result.stdout
+    if command == "auth":
+        assert "--no-browser" in result.stdout
 
 
 def test_colab_check_rejects_missing_client_json_before_allocating(
