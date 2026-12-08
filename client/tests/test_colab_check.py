@@ -96,6 +96,8 @@ def test_colab_check_runs_jupyter_and_confirms_owned_runtime_cleanup(
     json_path, api, probe = checkpoint
     credential_cache = tmp_path / "google-credential.json"
     connection = object()
+    refreshed_connection = object()
+    api.connection_info.return_value = refreshed_connection
 
     def allocate(allocation: Allocation) -> object:
         progress = capsys.readouterr().out
@@ -104,7 +106,13 @@ def test_colab_check_runs_jupyter_and_confirms_owned_runtime_cleanup(
         allocation.operation_name = "operations/create-crux-test"
         return connection
 
+    def check_jupyter(initial_connection, *, refresh_connection):
+        assert initial_connection is connection
+        api.release.assert_not_called()
+        assert refresh_connection() is refreshed_connection
+
     api.allocate.side_effect = allocate
+    probe.side_effect = check_jupyter
     assert (
         cli.main(
             [
@@ -120,8 +128,9 @@ def test_colab_check_runs_jupyter_and_confirms_owned_runtime_cleanup(
     )
 
     colab_check.open_colab_api.assert_called_once_with(json_path, credential_cache)
-    probe.assert_called_once_with(connection)
+    probe.assert_called_once()
     allocation = api.allocate.call_args.args[0]
+    api.connection_info.assert_called_once_with(allocation)
     assert api.release.call_args.args[0] is allocation
     progress = capsys.readouterr().out
     assert "operations/create-crux-test" in progress

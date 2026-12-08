@@ -7,24 +7,40 @@ import json
 import logging
 from collections import deque
 from contextlib import contextmanager
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from unittest.mock import Mock
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
 httpx = pytest.importorskip("httpx")
 pytest.importorskip("websockets.sync.client")
+websocket_http = pytest.importorskip("websockets.http11")
 jupyter = pytest.importorskip("crux_client.colab_jupyter")
 
 _SENTINEL = "crux-synthetic-password-sentinel"
 _PROXY_TOKEN = "crux-synthetic-proxy-token"
-_CONNECTION = SimpleNamespace(url="https://runtime.example/user/crux/", token=_PROXY_TOKEN)
+_RENEWED_TOKEN = "crux-renewed-synthetic-proxy-token"
+_CONNECTION = jupyter.RuntimeConnection(
+    url="https://runtime.example/user/crux/",
+    token=_PROXY_TOKEN,
+    expires_at=datetime.now(UTC) + timedelta(hours=1),
+)
+_RENEWED = replace(_CONNECTION, token=_RENEWED_TOKEN)
+
+
+def _unchanged_connection():
+    return _CONNECTION
 
 
 class FakeChannels:
     def __init__(self, *, prompt=None, leak_history=False, omit_execute_reply=False):
         self.frames = deque()
         self.sent = []
+        self.handshake_tokens = []
+        self.open_timeouts = []
         self.prompt = prompt or {"prompt": "Crux checkpoint password: ", "password": True}
         self.leak_history = leak_history
         self.omit_execute_reply = omit_execute_reply
@@ -93,19 +109,23 @@ class FakeChannels:
 def setup_transport(monkeypatch):
     http_client = httpx.Client
 
-    def setup(channels, *, delete_status=204, interrupt=False):
+    def setup(channels, *, delete_status=204, interrupt=False, reject_at=None, lose_create=False):
         seen = []
 
         def handle(request):
             seen.append(request)
-            assert request.headers["X-Colab-Runtime-Proxy-Token"] == _PROXY_TOKEN
+            token = request.headers["X-Colab-Runtime-Proxy-Token"]
+            assert token in {_PROXY_TOKEN, _RENEWED_TOKEN}
             assert request.url.query == b""
+            if request.method == reject_at and token == _PROXY_TOKEN:
+                return httpx.Response(404)
             if request.method == "POST":
                 assert json.loads(request.content) == {"name": "python3"}
+                if lose_create:
+                    raise httpx.ReadTimeout("synthetic kernel creation response lost")
                 return httpx.Response(201, json={"id": "owned-kernel"})
             return httpx.Response(delete_status)
 
-        @contextmanager
         def connect(url, **options):
             parts = urlsplit(url)
             assert (parts.scheme, parts.netloc, parts.path) == (
@@ -115,12 +135,22 @@ def setup_transport(monkeypatch):
             )
             (session_id,) = parse_qs(parts.query)["session_id"]
             assert set(parse_qs(parts.query)) == {"session_id"}
-            assert options["additional_headers"] == {"X-Colab-Runtime-Proxy-Token": _PROXY_TOKEN}
+            token = options["additional_headers"]["X-Colab-Runtime-Proxy-Token"]
+            assert token in {_PROXY_TOKEN, _RENEWED_TOKEN}
+            channels.handshake_tokens.append(token)
+            channels.open_timeouts.append(options["open_timeout"])
             assert options["logger"].disabled
+            if reject_at == "handshake" and token == _PROXY_TOKEN:
+                raise jupyter.InvalidStatus(websocket_http.Response(404, "Not Found", {}))
             if interrupt:
                 raise KeyboardInterrupt
-            yield channels
-            assert {message["header"]["session"] for message in channels.sent} == {session_id}
+
+            @contextmanager
+            def socket():
+                yield channels
+                assert {message["header"]["session"] for message in channels.sent} == {session_id}
+
+            return socket()
 
         monkeypatch.setattr(
             jupyter.httpx,
@@ -188,7 +218,7 @@ def test_probe_rejects_unapproved_stdin_and_deletes_kernel(setup_transport, prom
     channels = FakeChannels(prompt=prompt)
     requests = setup_transport(channels)
     with pytest.raises(jupyter.JupyterProbeError, match="unexpected stdin"):
-        jupyter.probe_jupyter(_CONNECTION)
+        jupyter.probe_jupyter(_CONNECTION, refresh_connection=_unchanged_connection)
     assert_owned_kernel_cleanup(requests)
     assert all(_SENTINEL not in json.dumps(message) for message in channels.sent)
 
@@ -196,27 +226,162 @@ def test_probe_rejects_unapproved_stdin_and_deletes_kernel(setup_transport, prom
 def test_probe_detects_exposed_history_without_repeating_secret(setup_transport, caplog):
     requests = setup_transport(FakeChannels(leak_history=True))
     with pytest.raises(jupyter.JupyterProbeError, match="exposed the private stdin") as error:
-        jupyter.probe_jupyter(_CONNECTION)
+        jupyter.probe_jupyter(_CONNECTION, refresh_connection=_unchanged_connection)
     assert _SENTINEL not in str(error.value) + caplog.text
-    assert_owned_kernel_cleanup(requests)
-
-
-def test_probe_does_not_treat_idle_as_success(setup_transport):
-    requests = setup_transport(FakeChannels(omit_execute_reply=True))
-    with pytest.raises(jupyter.JupyterProbeError, match="timed out"):
-        jupyter.probe_jupyter(_CONNECTION)
     assert_owned_kernel_cleanup(requests)
 
 
 def test_probe_deletes_owned_kernel_after_ctrl_c(setup_transport):
     requests = setup_transport(FakeChannels(), interrupt=True)
     with pytest.raises(KeyboardInterrupt):
-        jupyter.probe_jupyter(_CONNECTION)
+        jupyter.probe_jupyter(_CONNECTION, refresh_connection=_unchanged_connection)
     assert_owned_kernel_cleanup(requests)
 
 
 def test_probe_requires_confirmation_of_kernel_cleanup(setup_transport):
     requests = setup_transport(FakeChannels(), delete_status=404)
     with pytest.raises(jupyter.JupyterProbeError, match="cleanup could not be confirmed"):
-        jupyter.probe_jupyter(_CONNECTION)
+        jupyter.probe_jupyter(_CONNECTION, refresh_connection=_unchanged_connection)
     assert_owned_kernel_cleanup(requests)
+
+
+def test_probe_refreshes_near_expiry_before_creating_kernel(setup_transport):
+    channels = FakeChannels()
+    requests = setup_transport(channels)
+    expires_soon = replace(_CONNECTION, expires_at=datetime.now(UTC) + timedelta(seconds=1))
+    refresh = Mock(return_value=_RENEWED)
+
+    jupyter.probe_jupyter(expires_soon, refresh_connection=refresh)
+
+    refresh.assert_called_once_with()
+    assert_owned_kernel_cleanup(requests)
+    assert [req.headers["X-Colab-Runtime-Proxy-Token"] for req in requests] == [_RENEWED_TOKEN] * 2
+    assert channels.handshake_tokens == [_RENEWED_TOKEN]
+
+
+def test_probe_refreshes_credential_that_would_expire_during_execution(setup_transport):
+    channels = FakeChannels()
+    requests = setup_transport(channels)
+    expires_soon = replace(_CONNECTION, expires_at=datetime.now(UTC) + timedelta(seconds=30))
+    refresh = Mock(return_value=_RENEWED)
+
+    jupyter.probe_jupyter(expires_soon, refresh_connection=refresh)
+
+    refresh.assert_called_once_with()
+    assert_owned_kernel_cleanup(requests)
+    assert [req.headers["X-Colab-Runtime-Proxy-Token"] for req in requests] == [
+        _PROXY_TOKEN,
+        _RENEWED_TOKEN,
+    ]
+    assert channels.handshake_tokens == [_RENEWED_TOKEN]
+
+
+@pytest.mark.parametrize(
+    ("rejected", "expected_http", "expected_handshakes"),
+    [
+        (
+            "POST",
+            [("POST", _PROXY_TOKEN), ("POST", _RENEWED_TOKEN), ("DELETE", _RENEWED_TOKEN)],
+            [_RENEWED_TOKEN],
+        ),
+        (
+            "handshake",
+            [("POST", _PROXY_TOKEN), ("DELETE", _RENEWED_TOKEN)],
+            [_PROXY_TOKEN, _RENEWED_TOKEN],
+        ),
+        (
+            "DELETE",
+            [("POST", _PROXY_TOKEN), ("DELETE", _PROXY_TOKEN), ("DELETE", _RENEWED_TOKEN)],
+            [_PROXY_TOKEN],
+        ),
+    ],
+)
+def test_probe_retries_one_404_with_new_credentials(
+    setup_transport, rejected, expected_http, expected_handshakes
+):
+    channels = FakeChannels()
+    requests = setup_transport(channels, reject_at=rejected)
+    refresh = Mock(return_value=_RENEWED)
+
+    jupyter.probe_jupyter(_CONNECTION, refresh_connection=refresh)
+
+    refresh.assert_called_once_with()
+    assert [(req.method, req.headers["X-Colab-Runtime-Proxy-Token"]) for req in requests] == (
+        expected_http
+    )
+    assert all(
+        req.url.path.endswith("/api/kernels/owned-kernel")
+        for req in requests
+        if req.method == "DELETE"
+    )
+    assert channels.handshake_tokens == expected_handshakes
+    assert [req["header"]["msg_type"] for req in channels.sent].count("execute_request") == 2
+
+
+def test_probe_does_not_retry_lost_kernel_create_response(setup_transport):
+    channels = FakeChannels()
+    requests = setup_transport(channels, lose_create=True)
+    refresh = Mock(return_value=_RENEWED)
+
+    with pytest.raises(jupyter.JupyterProbeError, match="kernel creation request failed"):
+        jupyter.probe_jupyter(_CONNECTION, refresh_connection=refresh)
+
+    assert [request.method for request in requests] == ["POST"]
+    assert not channels.handshake_tokens
+    refresh.assert_not_called()
+
+
+def test_probe_keeps_protocol_deadline_after_handshake_retry(setup_transport, monkeypatch):
+    channels = FakeChannels()
+    requests = setup_transport(channels, reject_at="handshake")
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(jupyter, "time", SimpleNamespace(monotonic=lambda: clock.now))
+
+    def refresh():
+        clock.now += 2.0
+        return _RENEWED
+
+    jupyter.probe_jupyter(_CONNECTION, refresh_connection=refresh, timeout=5.0)
+
+    assert_owned_kernel_cleanup(requests)
+    assert channels.open_timeouts == [5.0, 3.0]
+
+
+def test_probe_requires_execute_reply_and_does_not_replay_after_timeout(setup_transport):
+    channels = FakeChannels(omit_execute_reply=True)
+    requests = setup_transport(channels)
+    refresh = Mock(return_value=_RENEWED)
+
+    with pytest.raises(jupyter.JupyterProbeError, match="timed out"):
+        jupyter.probe_jupyter(_CONNECTION, refresh_connection=refresh)
+
+    assert_owned_kernel_cleanup(requests)
+    assert channels.handshake_tokens == [_PROXY_TOKEN]
+    assert [req["header"]["msg_type"] for req in channels.sent].count("execute_request") == 1
+    refresh.assert_not_called()
+
+
+def test_probe_reports_cleanup_unconfirmed_after_second_404(setup_transport):
+    requests = setup_transport(FakeChannels(), delete_status=404)
+    refresh = Mock(return_value=_RENEWED)
+
+    with pytest.raises(jupyter.JupyterProbeError, match="cleanup could not be confirmed"):
+        jupyter.probe_jupyter(_CONNECTION, refresh_connection=refresh)
+
+    refresh.assert_called_once_with()
+    assert [request.method for request in requests] == ["POST", "DELETE", "DELETE"]
+    assert requests[1].url == requests[2].url
+
+
+def test_probe_raises_cleanup_failure_inside_caller_exception_handler(setup_transport):
+    requests = setup_transport(FakeChannels(), delete_status=404)
+    outer = RuntimeError("unrelated caller error")
+
+    with pytest.raises(jupyter.JupyterProbeError, match="cleanup could not be confirmed"):
+        try:
+            raise outer
+        except RuntimeError:
+            jupyter.probe_jupyter(_CONNECTION, refresh_connection=_unchanged_connection)
+
+    assert_owned_kernel_cleanup(requests)
+    assert not hasattr(outer, "__notes__")

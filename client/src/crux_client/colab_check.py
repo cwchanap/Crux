@@ -27,7 +27,7 @@ def run_checkpoint(oauth_client: Path | None = None, credentials_path: Path | No
             connection = api.allocate(allocation)
             if allocation.operation_name is not None:
                 print(f"Colab completed operation {allocation.operation_name}", flush=True)
-            probe_jupyter(connection)
+            probe_jupyter(connection, refresh_connection=lambda: api.connection_info(allocation))
             print("Verified Jupyter execution and password input.", flush=True)
             completed = True
         finally:
