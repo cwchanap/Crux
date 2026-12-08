@@ -28,6 +28,7 @@ from src.benchmark.separators import (
     load_separator_environment_manifest,
     load_separator_lock,
 )
+from src.processes import stop_process_group
 from tests.benchmark.test_separator_environment_probe import _synthetic_environment
 
 FIXTURE_ROOT = Path(__file__).parents[1] / "fixtures" / "separators"
@@ -851,6 +852,8 @@ class _FakePopen:
         self.terminate_wait_timeout = terminate_wait_timeout
         self.leader_exits_after_term = leader_exits_after_term
         self.pid = 4321
+        self.stdout = None
+        self.stderr = None
         self.argv: list[str] = []
         self.kwargs: dict[str, object] = {}
         self.wait_calls: list[float | None] = []
@@ -3003,7 +3006,7 @@ def test_run_separator_process_rejects_start_failure(
 
 
 # ---------------------------------------------------------------------------
-# _stop_separator_process_group error handling
+# stop_process_group error handling
 # ---------------------------------------------------------------------------
 
 
@@ -3021,7 +3024,7 @@ def test_stop_separator_process_group_swallows_killpg_errors(
         "Popen",
         lambda *_args, **_kwargs: fake,
     )
-    separators._stop_separator_process_group(fake)
+    stop_process_group(fake)
 
 
 def test_stop_separator_process_group_waits_after_grace_timeout(
@@ -3029,7 +3032,7 @@ def test_stop_separator_process_group_waits_after_grace_timeout(
 ) -> None:
     fake = _FakePopen(terminate_wait_timeout=True)
     monkeypatch.setattr(os, "killpg", lambda *_args: None)
-    separators._stop_separator_process_group(fake)
+    stop_process_group(fake)
     assert fake.wait_calls == [5.0, None]
 
 
@@ -3641,7 +3644,7 @@ def test_stop_separator_process_group_swallows_final_wait_error(
             raise OSError("wait error")
 
     monkeypatch.setattr(fake, "wait", wait_then_raise)
-    separators._stop_separator_process_group(fake)
+    stop_process_group(fake)
 
 
 def test_require_same_model_state_detects_state_change() -> None:

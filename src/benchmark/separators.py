@@ -7,7 +7,6 @@ import hashlib
 import math
 import os
 import re
-import signal
 import stat
 import subprocess
 import sys
@@ -37,6 +36,12 @@ from src.benchmark.backend_identity import (
     sha256_hex,
     strict_json_loads,
 )
+from src.processes import TERMINATE_GRACE_SECONDS as SEPARATOR_TERMINATE_GRACE_SECONDS
+from src.processes import (
+    isolated_python_environment,
+    run_logged_process,
+    set_spleeter_model_environment,
+)
 
 SEPARATOR_LOCK_SCHEMA = "crux.separator-lock/v2"
 SEPARATOR_ENVIRONMENT_SCHEMA = "crux.separator-environment/v1"
@@ -52,7 +57,6 @@ ATTESTATION_FAILURE_CODES = frozenset(
 SPLEETER_SEPARATOR_ID = "spleeter4-drums-v1"
 HTDEMUCS_SEPARATOR_ID = "htdemucs-drums-v1"
 SEPARATOR_TIMEOUT_SECONDS = 1800.0
-SEPARATOR_TERMINATE_GRACE_SECONDS = 5.0
 STEM_NEAR_SILENT_DBFS = -80.0
 STEM_CLIP_ABS = 0.9999
 STEM_MAX_DURATION_DELTA_SECONDS = 0.5
@@ -109,17 +113,6 @@ _ENVIRONMENT_ROOT_TAGS = frozenset(
     }
 )
 _DISTRIBUTION_NAME_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\Z")
-_PYTHON_IMPORT_DISCOVERY_ENVIRONMENT_KEYS = frozenset(
-    {
-        "PYTHONCASEOK",
-        "PYTHONHOME",
-        "PYTHONNOUSERSITE",
-        "PYTHONPATH",
-        "PYTHONPLATLIBDIR",
-        "PYTHONSAFEPATH",
-        "PYTHONUSERBASE",
-    }
-)
 
 # Commands intentionally contain only interpreter-independent arguments.  The
 # freeze script records the interpreter separately, while the runner supplies
@@ -568,7 +561,7 @@ def _run_separator_environment_probe(
             [os.fspath(interpreter), "-I", os.fspath(probe_path), "--with-library-roots"],
             check=False,
             capture_output=True,
-            env=_isolated_python_environment(),
+            env=isolated_python_environment(),
             timeout=SEPARATOR_TIMEOUT_SECONDS,
         )
     except (OSError, subprocess.SubprocessError) as error:
@@ -607,14 +600,6 @@ def _run_separator_environment_probe(
             "separator_environment_probe_failed",
             "separator environment probe output is not canonical",
         ) from error
-
-
-def _isolated_python_environment() -> dict[str, str]:
-    """Remove parent variables that can alter Python import discovery."""
-    environment = dict(os.environ)
-    for key in _PYTHON_IMPORT_DISCOVERY_ENVIRONMENT_KEYS:
-        environment.pop(key, None)
-    return environment
 
 
 def _require_absolute_model_root(model_root: Path) -> Path:
@@ -1605,18 +1590,11 @@ def _build_separator_launch_environment(
     if not isinstance(model_root, Path):
         raise TypeError("model_root must be a Path")
     policy = _SEPARATOR_POLICIES[separator_id]
-    environment = dict(os.environ)
-    for key in _PYTHON_IMPORT_DISCOVERY_ENVIRONMENT_KEYS:
-        environment.pop(key, None)
+    environment = isolated_python_environment()
     for key in policy["environment_discovery_keys"]:
         environment.pop(key, None)
     if separator_id == SPLEETER_SEPARATOR_ID:
-        environment["MODEL_PATH"] = os.fspath(model_root)
-        if cuda_library_dirs:
-            library_paths = [os.fspath(path) for path in cuda_library_dirs]
-            if environment.get("LD_LIBRARY_PATH"):
-                library_paths.append(environment["LD_LIBRARY_PATH"])
-            environment["LD_LIBRARY_PATH"] = os.pathsep.join(library_paths)
+        set_spleeter_model_environment(environment, model_root, cuda_library_dirs)
     return environment
 
 
@@ -2005,60 +1983,23 @@ def _run_separator_process(
     cwd: Path,
     env: Mapping[str, str],
 ) -> None:
-    popen_options: dict[str, object] = {
-        "cwd": cwd,
-        "env": dict(env),
-        "stdin": subprocess.DEVNULL,
-        "stdout": subprocess.PIPE,
-        "stderr": subprocess.PIPE,
-        "shell": False,
-        "start_new_session": True,
-    }
     try:
-        process = subprocess.Popen(argv, **popen_options)
+        run_logged_process(argv, cwd=cwd, env=dict(env), timeout=SEPARATOR_TIMEOUT_SECONDS)
     except OSError as error:
         raise SeparatorExecutionError(
             "separator_start_failed",
             "separator interpreter could not be started",
         ) from error
-
-    try:
-        process.communicate(timeout=SEPARATOR_TIMEOUT_SECONDS)
-    except (KeyboardInterrupt, SystemExit):
-        _stop_separator_process_group(process)
-        raise
     except subprocess.TimeoutExpired as error:
-        _stop_separator_process_group(process)
         raise SeparatorExecutionError(
             "separator_timeout",
             "separator exceeded the fixed execution timeout",
         ) from error
-    if process.returncode != 0:
+    except subprocess.CalledProcessError as error:
         raise SeparatorExecutionError(
             "separator_nonzero_exit",
-            f"separator exited with status {process.returncode}",
-        )
-
-
-def _stop_separator_process_group(process: subprocess.Popen[bytes]) -> None:
-    try:
-        os.killpg(process.pid, signal.SIGTERM)
-    except (OSError, ProcessLookupError):
-        pass
-    leader_reaped = True
-    try:
-        process.wait(timeout=SEPARATOR_TERMINATE_GRACE_SECONDS)
-    except subprocess.TimeoutExpired:
-        leader_reaped = False
-    try:
-        os.killpg(process.pid, signal.SIGKILL)
-    except (OSError, ProcessLookupError):
-        pass
-    if not leader_reaped:
-        try:
-            process.wait()
-        except (OSError, subprocess.TimeoutExpired):
-            pass
+            f"separator exited with status {error.returncode}",
+        ) from error
 
 
 def _qc_stem_bytes(content: bytes, source_duration_sec: float) -> StemQc:

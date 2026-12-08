@@ -8,9 +8,7 @@ from io import BytesIO
 from pathlib import Path, PurePosixPath
 from typing import Literal
 
-import librosa
-import soundfile
-
+from src.audio_io import write_mono_pcm16
 from src.benchmark.artifact_io import read_regular_file_no_follow
 from src.benchmark.backend_identity import require_sha256, sha256_hex, strict_json_loads
 from src.benchmark.backends import CanonicalAudio
@@ -279,10 +277,7 @@ def _materialize_canonical_audio(
         raise ValueError("canonical input must be beneath input_root") from None
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    samples, _ = librosa.load(source_input, sr=44100, mono=True, res_type="soxr_hq")
-    encoded = BytesIO()
-    soundfile.write(encoded, samples, 44100, format="WAV", subtype="PCM_16")
-    output_path.write_bytes(encoded.getbuffer())
+    write_mono_pcm16(source_input, output_path)
     return load_materialized_audio(
         path=output_path,
         source_audio_id=source_audio.source_audio_id,
