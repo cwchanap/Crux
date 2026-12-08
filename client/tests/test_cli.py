@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import importlib
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -11,6 +12,7 @@ from crux_client import cli, docker
 from crux_client.contract import (
     DEFAULT_CPU_IMAGE,
     DEFAULT_IMAGE,
+    RUN_ARTIFACTS,
     JobSpec,
     hash_file,
     normalize_title,
@@ -130,6 +132,72 @@ def test_bind_arguments_and_token_forwarding(
     assert "HF_TOKEN" not in docker._create_args(
         job, source, tmp_path, tmp_path, tmp_path / "spec", "a" * 32
     )
+
+
+@pytest.fixture
+def docker_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[JobSpec, Path, Path]:
+    source = tmp_path / "song.mp3"
+    output = tmp_path / "out"
+    job = JobSpec("a" * 64, source.name, source.stem, None, DEFAULT_CPU_IMAGE, device="cpu")
+
+    def worker(_job: JobSpec, _source: Path, staging: Path, _cache: Path, _spec: Path) -> None:
+        for name in RUN_ARTIFACTS:
+            contents = '{"status":"success"}' if name == "run.json" else f"worker {name}"
+            (staging / name).write_text(contents, encoding="utf-8")
+
+    monkeypatch.setattr(docker, "_require_local_docker", lambda: None)
+    monkeypatch.setattr(docker, "_cache_directory", lambda: tmp_path / "cache")
+    monkeypatch.setattr(docker, "_run_container", worker)
+    monkeypatch.setattr(docker, "validate_package", lambda *_args, **_kwargs: None)
+    return job, source, output
+
+
+def test_docker_publish_preserves_racing_writers_and_keeps_diagnostics(
+    docker_publication: tuple[JobSpec, Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job, source, output = docker_publication
+    publish = docker._publish_file
+
+    def publish_with_competing_writer(staged: Path, destination: Path) -> None:
+        if destination.name == "run.json":
+            chart = destination.with_name("chart.dtx")
+            (output.parent / "other-chart").write_text("external replacement", encoding="utf-8")
+            (output.parent / "other-chart").replace(chart)
+            destination.write_text("external report", encoding="utf-8")
+        publish(staged, destination)
+
+    monkeypatch.setattr(docker, "_publish_file", publish_with_competing_writer)
+    with pytest.raises(FileExistsError):
+        docker.run_docker(job, source, output)
+
+    assert (output / "run.json").read_text(encoding="utf-8") == "external report"
+    assert (output / "chart.dtx").read_text(encoding="utf-8") == "external replacement"
+    (diagnostics,) = output.glob("crux-diagnostics-*")
+    assert {path.name for path in output.iterdir()} == {"run.json", "chart.dtx", diagnostics.name}
+    assert json.loads((diagnostics / "run.json").read_bytes())["status"] == "failed"
+    assert (diagnostics / "pipeline.log").read_text(encoding="utf-8") == "worker pipeline.log"
+
+
+def test_docker_publish_rolls_back_an_interrupt_after_creating_a_destination(
+    docker_publication: tuple[JobSpec, Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job, source, output = docker_publication
+    publish = docker._publish_file
+
+    def publish_with_interrupt(staged: Path, destination: Path) -> None:
+        publish(staged, destination)
+        if destination.name == "drums.mid":
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(docker, "_publish_file", publish_with_interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        docker.run_docker(job, source, output)
+
+    assert {path.name for path in output.iterdir()} == {"run.json", "pipeline.log"}
+    assert json.loads((output / "run.json").read_bytes())["status"] == "cancelled"
+    assert (output / "pipeline.log").read_text(encoding="utf-8") == "worker pipeline.log"
 
 
 def test_client_delegates_only_requested_legacy_commands(monkeypatch: pytest.MonkeyPatch) -> None:

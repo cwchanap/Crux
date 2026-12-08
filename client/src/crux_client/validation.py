@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import stat
+import struct
 import wave
 import zipfile
 from pathlib import Path
@@ -27,9 +28,12 @@ from crux_client.contract import (
     is_sha256,
     validate_bpm,
 )
-from crux_client.dtx_parser import parse_dtx_text
+from crux_client.dtx_parser import HEADER_RE, parse_dtx_text
 from crux_client.set_def_parser import SetDefSlot, parse_set_def_text
 from crux_client.timing import build_dtx_timing_map
+
+# DTXWeb's playable drum channels run from 11 through 1C.
+_DRUM_LANES = frozenset(f"{channel:02X}" for channel in range(0x11, 0x1D))
 
 
 def validate_package(
@@ -42,12 +46,11 @@ def validate_package(
 
     if report is None:
         report = json.loads(_read_utf8_lf(output_dir / "run.json"))
-    reported_job, frames, bpm, final_measure = _validate_report(report, job)
+    reported_job, frames, bpm, final_measure, hit_count = _validate_report(report, job)
+    _validate_midi(output_dir / "drums.mid")
     _validate_wav(output_dir / "bgm.wav", channels=2, frames=frames)
     _validate_wav(output_dir / "silence.wav", channels=1, frames=4410, silent=True)
-    _validate_chart(output_dir, reported_job.title, frames, bpm, final_measure)
-    if (output_dir / "drums.mid").stat().st_size == 0:
-        raise ValueError("MIDI file is empty")
+    _validate_chart(output_dir, reported_job.title, frames, bpm, final_measure, hit_count)
     _validate_zip(output_dir)
     return report
 
@@ -65,7 +68,7 @@ def _object(value: Any, label: str) -> dict[str, Any]:
     return value
 
 
-def _validate_report(report: Any, job: JobSpec | None) -> tuple[JobSpec, int, float, int]:
+def _validate_report(report: Any, job: JobSpec | None) -> tuple[JobSpec, int, float, int, int]:
     record = _object(report, "run")
     if record.get("schema") != RUN_SCHEMA or record.get("status") != "success":
         raise ValueError("run.json does not describe a successful transcription")
@@ -126,6 +129,15 @@ def _validate_report(report: Any, job: JobSpec | None) -> tuple[JobSpec, int, fl
     ):
         raise ValueError("invalid report converter identity or chart timing")
 
+    written_notes = midi.get("written_note_count")
+    collisions = converter.get("collision_count")
+    unmapped = converter.get("unmapped_count")
+    if any(type(count) is not int or count < 0 for count in (written_notes, collisions, unmapped)):
+        raise ValueError("invalid report MIDI or converter note counts")
+    hit_count = written_notes - collisions - unmapped
+    if hit_count < 0:
+        raise ValueError("converter losses exceed the reported MIDI note count")
+
     warnings = record.get("warnings")
     if not isinstance(warnings, list) or not all(isinstance(warning, str) for warning in warnings):
         raise ValueError("invalid report warnings")
@@ -133,7 +145,42 @@ def _validate_report(report: Any, job: JobSpec | None) -> tuple[JobSpec, int, fl
         record.get("stages"), "stages"
     ):
         raise ValueError("missing report defaults or stage outcomes")
-    return reported_job, frames, effective_bpm, measure
+    return reported_job, frames, effective_bpm, measure, hit_count
+
+
+def _validate_midi(path: Path) -> None:
+    """Verify the SMF header and track boundaries without decoding MIDI events."""
+    with path.open("rb") as stream:
+        size = stream.seek(0, 2)
+        stream.seek(0)
+        header = stream.read(14)
+        if len(header) != 14:
+            raise ValueError("drums.mid has an incomplete MIDI header")
+        magic, header_size, file_format, tracks, division = struct.unpack(">4sIHHH", header)
+        if (
+            magic != b"MThd"
+            or not 6 <= header_size <= size - 8
+            or file_format not in (0, 1)
+            or tracks == 0
+            or (file_format == 0 and tracks != 1)
+        ):
+            raise ValueError("drums.mid has an invalid MIDI header")
+        if division != MIDI_RESOLUTION:
+            raise ValueError(f"drums.mid must use {MIDI_RESOLUTION} ticks per beat")
+        stream.seek(8 + header_size)
+        for _ in range(tracks):
+            chunk = stream.read(8)
+            if len(chunk) != 8:
+                raise ValueError("drums.mid is missing a MIDI track header")
+            kind, length = struct.unpack(">4sI", chunk)
+            end = stream.tell() + length
+            if kind != b"MTrk" or length < 4 or end > size:
+                raise ValueError("drums.mid has an invalid or truncated MIDI track")
+            stream.seek(end - 3)
+            if stream.read(3) != b"\xff\x2f\x00":
+                raise ValueError("drums.mid track is missing its end-of-track marker")
+        if stream.tell() != size:
+            raise ValueError("drums.mid has trailing data after the declared MIDI tracks")
 
 
 def _validate_wav(path: Path, *, channels: int, frames: int, silent: bool = False) -> None:
@@ -160,7 +207,9 @@ def _validate_wav(path: Path, *, channels: int, frames: int, silent: bool = Fals
         raise ValueError(f"invalid WAV: {path.name}") from error
 
 
-def _validate_chart(output_dir: Path, title: str, frames: int, bpm: float, measure: int) -> None:
+def _validate_chart(
+    output_dir: Path, title: str, frames: int, bpm: float, measure: int, hit_count: int
+) -> None:
     set_def = parse_set_def_text(_read_utf8_lf(output_dir / "set.def"))
     referenced_slots = tuple(slot for slot in set_def.slots if slot.file or slot.label)
     if (
@@ -170,9 +219,15 @@ def _validate_chart(output_dir: Path, title: str, frames: int, bpm: float, measu
     ):
         raise ValueError("set.def does not contain the expected title and Drums chart reference")
 
-    chart = parse_dtx_text(
-        _read_utf8_lf(output_dir / "chart.dtx", allow_bom=True), chart_id="chart"
-    )
+    chart_text = _read_utf8_lf(output_dir / "chart.dtx", allow_bom=True)
+    bpm_headers = [
+        line
+        for line in chart_text.splitlines()
+        if (header := HEADER_RE.match(line.strip())) and header["key"].upper() == "BPM"
+    ]
+    if len(bpm_headers) != 1 or bpm_headers[0].partition(":")[0].strip() != "#BPM":
+        raise ValueError("chart must declare exactly one base #BPM header")
+    chart = parse_dtx_text(chart_text, chart_id="chart")
     if chart.title_text != title or chart.base_bpm != bpm or chart.bpm_events or chart.warnings:
         raise ValueError("chart title or constant BPM does not match the report")
     if chart.wav_table != {"01": "silence.wav", "02": "bgm.wav"}:
@@ -182,6 +237,14 @@ def _validate_chart(output_dir: Path, title: str, frames: int, bpm: float, measu
     bgm = chart.bgm_events[0]
     if (bgm.measure, bgm.position, bgm.note_id) != (0, 0.0, "02"):
         raise ValueError("chart BGM must trigger WAV02 at the start of measure zero")
+    if any(event.lane_id not in _DRUM_LANES for event in chart.events):
+        raise ValueError("chart contains a hit on an unsupported drum lane")
+    if len(chart.events) != hit_count:
+        raise ValueError(
+            "chart hit count must match the report's MIDI notes minus converter losses"
+        )
+    if len({(event.measure, event.position, event.lane_id) for event in chart.events}) != hit_count:
+        raise ValueError("chart contains duplicate drum hits in the same lane and cell")
     if any(event.note_id != "01" for event in chart.events):
         raise ValueError("drum notes must reference WAV01")
     if any(

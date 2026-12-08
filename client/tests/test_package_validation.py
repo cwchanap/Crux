@@ -20,11 +20,25 @@ from crux_client.contract import (
 )
 from crux_client.validation import validate_package
 
+# One collision between adjacent closed hi-hat hits and one unmapped pitch.
+_MIDI_FIXTURE = bytes.fromhex(
+    "4d546864 00000006 0000 0001 01e0 "  # Format 0, one track, 480 PPQ.
+    "4d54726b 0000002c "
+    "00ff510306aec4 00ff580404021808 "  # 137 BPM and 4/4.
+    "8360992a64 00997f64 01892a00 00992a64 18892a00 00897f00 00ff2f00"
+)
+
 
 def _write_wav(path: Path, channels: int, frames: int) -> None:
     with wave.open(str(path), "wb") as output:
         output.setparams((channels, 2, 44100, 0, "NONE", "not compressed"))
         output.writeframes(b"\x00" * channels * 2 * frames)
+
+
+def _write_archive(output: Path) -> None:
+    with ZipFile(output / "package.zip", "w") as archive:
+        for name in PACKAGE_MEMBERS:
+            archive.write(output / name, name)
 
 
 @pytest.fixture
@@ -41,12 +55,14 @@ def package(tmp_path: Path) -> tuple[Path, JobSpec]:
             "muscriptor": {"checkpoint_sha256": "c" * 64},
         },
         "tempo": {"resolved_bpm": 137, "effective_bpm": 137, "method": "provided"},
-        "midi": {"resolution": 480, "initial_tempo_bpm": 137},
+        "midi": {"resolution": 480, "initial_tempo_bpm": 137, "written_note_count": 3},
         "converter": {
             "revision": DTXWEB_REVISION,
             "sha256": "d" * 64,
             "bpm": 137,
             "final_measure": 0,
+            "collision_count": 1,
+            "unmapped_count": 1,
         },
         "warnings": [],
         "defaults": {"runtime": "docker"},
@@ -63,14 +79,10 @@ def package(tmp_path: Path) -> tuple[Path, JobSpec]:
         encoding="utf-8",
         newline="\n",
     )
-    (tmp_path / "drums.mid").write_bytes(
-        b"MThd\x00\x00\x00\x06\x00\x00\x00\x01\x01\xe0MTrk\x00\x00\x00\x04\x00\xff\x2f\x00"
-    )
+    (tmp_path / "drums.mid").write_bytes(_MIDI_FIXTURE)
     _write_wav(tmp_path / "bgm.wav", channels=2, frames=22050)
     _write_wav(tmp_path / "silence.wav", channels=1, frames=4410)
-    with ZipFile(tmp_path / "package.zip", "w") as archive:
-        for name in PACKAGE_MEMBERS:
-            archive.write(tmp_path / name, name)
+    _write_archive(tmp_path)
     return tmp_path, job
 
 
@@ -93,6 +105,15 @@ def test_validate_package_checks_job_identity(package: tuple[Path, JobSpec]) -> 
         ("chart.dtx", b"#00002: 1", b"#00102: 1", "final measure-length marker"),
         ("chart.dtx", b"#00011: 00010000", b"#00011: 00020000", "drum notes must reference"),
         ("chart.dtx", b"#00011: 00010000", b"#00011: 0001000000", "outside the 1/192 grid"),
+        ("chart.dtx", b"#00011: 00010000", b"#000FF: 00010000", "unsupported drum lane"),
+        ("chart.dtx", b"#00011: 00010000", b"", "chart hit count"),
+        ("chart.dtx", b"#BPM: 137", b"#bpm: 137", "exactly one base #BPM header"),
+        (
+            "chart.dtx",
+            b"#BPM: 137",
+            b"#BPM: 250\n#BPM: 137",
+            "exactly one base #BPM header",
+        ),
         ("set.def", b"chart.dtx", b"../chart.dtx", "Drums chart reference"),
     ],
 )
@@ -102,8 +123,67 @@ def test_validate_package_rejects_bad_chart_references(
     output, job = package
     path = output / name
     path.write_bytes(path.read_bytes().replace(old, new))
+    _write_archive(output)
     with pytest.raises(ValueError, match=expected):
         validate_package(output, job=job)
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        (b"nonempty text in place of a MIDI file", "invalid MIDI header"),
+        (_MIDI_FIXTURE.replace(b"\x01\xe0MTrk", b"\x00\x60MTrk"), "480 ticks per beat"),
+        (_MIDI_FIXTURE[:-2], "invalid or truncated MIDI track"),
+        (_MIDI_FIXTURE[:-1] + b"\x01", "missing its end-of-track marker"),
+    ],
+)
+def test_validate_package_rejects_invalid_midi_in_matching_zip(
+    package: tuple[Path, JobSpec], content: bytes, expected: str
+) -> None:
+    output, job = package
+    (output / "drums.mid").write_bytes(content)
+    _write_archive(output)
+    with pytest.raises(ValueError, match=expected):
+        validate_package(output, job=job)
+
+
+@pytest.mark.parametrize(
+    ("section", "field", "value", "expected"),
+    [
+        ("midi", "written_note_count", True, "invalid report MIDI or converter note counts"),
+        ("converter", "collision_count", -1, "invalid report MIDI or converter note counts"),
+        ("converter", "unmapped_count", 3, "converter losses exceed"),
+    ],
+)
+def test_validate_package_rejects_invalid_note_counts(
+    package: tuple[Path, JobSpec], section: str, field: str, value: int, expected: str
+) -> None:
+    output, job = package
+    report = json.loads((output / "run.json").read_bytes())
+    report[section][field] = value
+    with pytest.raises(ValueError, match=expected):
+        validate_package(output, job=job, report=report)
+
+
+def test_validate_package_accepts_a_chart_with_no_predicted_hits(
+    package: tuple[Path, JobSpec],
+) -> None:
+    output, job = package
+    report = json.loads((output / "run.json").read_bytes())
+    report["midi"]["written_note_count"] = 0
+    report["converter"].update(collision_count=0, unmapped_count=0)
+    (output / "run.json").write_bytes(json.dumps(report).encode())
+    chart = output / "chart.dtx"
+    chart.write_bytes(chart.read_bytes().replace(b"#00011: 00010000\n", b""))
+    (output / "drums.mid").write_bytes(
+        bytes.fromhex(
+            "4d546864 00000006 0000 0001 01e0 4d54726b 00000013 "
+            "00ff510306aec4 00ff580404021808 00ff2f00"
+        )
+    )
+    _write_archive(output)
+
+    assert validate_package(output, job=job) == report
 
 
 def test_validate_package_streams_wav_contents(package: tuple[Path, JobSpec]) -> None:
@@ -134,7 +214,7 @@ def test_validate_package_rejects_duplicate_zip_member(package: tuple[Path, JobS
 def test_validate_package_checks_that_zip_matches_output(package: tuple[Path, JobSpec]) -> None:
     output, job = package
     midi = output / "drums.mid"
-    midi.write_bytes(midi.read_bytes()[:-1] + b"\x01")
+    midi.write_bytes(_MIDI_FIXTURE.replace(b"\x99\x2a\x64", b"\x99\x2a\x63", 1))
     with pytest.raises(ValueError, match="ZIP member differs from output file: drums.mid"):
         validate_package(output, job=job)
 
@@ -160,8 +240,9 @@ def test_docker_client_publishes_only_validated_output(
     assert {file.name for file in output.iterdir()} == set(RUN_ARTIFACTS)
 
     (prepared / "drums.mid").write_bytes(b"bad midi")
+    _write_archive(prepared)
     failed_output = prepared / "failed-output"
-    with pytest.raises(ValueError, match="ZIP member"):
+    with pytest.raises(ValueError, match="MIDI header"):
         docker.run_docker(job, prepared / "test.mp3", failed_output)
     assert {file.name for file in failed_output.iterdir()} == {"run.json", "pipeline.log"}
     failed_report = json.loads((failed_output / "run.json").read_bytes())

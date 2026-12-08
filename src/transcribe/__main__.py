@@ -8,6 +8,7 @@ import os
 import shutil
 import signal
 import sys
+import warnings
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -101,6 +102,7 @@ def _run_pipeline(
     work: Path,
     report: dict[str, Any],
     log: Callable[[str], None],
+    warn: Callable[[str], None],
 ) -> None:
     stages = report["stages"]
     input_copy = work / f"input{source_suffix(job.source_name)}"
@@ -127,10 +129,6 @@ def _run_pipeline(
             "dtype": runtime.muscriptor_lock.dtype,
         }
 
-    def warn(message: str) -> None:
-        report["warnings"].append(message)
-        log(f"warning: {message}")
-
     mix_path = work / "mix.wav"
     with _stage(stages, "decode", log):
         mix = decode_mix(input_copy, mix_path, log=log)
@@ -156,7 +154,12 @@ def _run_pipeline(
             "frames": audio.audio_frame_count,
         }
 
-    with _stage(stages, "infer", log):
+    with _stage(stages, "infer", log), warnings.catch_warnings():
+
+        def forward_warning(message: Warning | str, category: type[Warning], *_: object) -> None:
+            warn(f"MuScriptor {category.__name__}: {message}")
+
+        warnings.showwarning = forward_warning
         backend = MuscriptorBackend(
             model_lock_path=runtime.muscriptor_lock, checkpoint_dir=runtime.checkpoint_path
         )
@@ -217,13 +220,19 @@ def run_job(
             "warnings": [],
             "stages": {},
         }
+
+        def warn(message: str) -> None:
+            message = redact(message)
+            report["warnings"].append(message)
+            log(f"warning: {message}")
+
         _write_report(output, report)
         try:
             with TemporaryDirectory(prefix="crux-job-") as temporary:
                 work = Path(temporary)
                 with _configure_job_cache(work, model_cache, job.device):
                     _run_pipeline(
-                        job, source, output, model_cache, spleeter_python, work, report, log
+                        job, source, output, model_cache, spleeter_python, work, report, log, warn
                     )
             stages = report["stages"]
             with _stage(stages, "validate", log):
