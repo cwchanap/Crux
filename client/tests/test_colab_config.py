@@ -63,6 +63,20 @@ def test_oauth_json_wins_over_the_environment(tmp_path: Path) -> None:
     assert resolve_desktop_config(path) == file_config
 
 
+def test_colab_rejects_a_mixed_desktop_and_web_oauth_config(tmp_path: Path) -> None:
+    path = tmp_path / "mixed.json"
+    installed = {
+        "client_id": CLIENT_ID,
+        "client_secret": SECRET_PLACEHOLDER,
+        "auth_uri": "https://accounts.google.com/o/oauth2/v2/auth",
+        "token_uri": "https://oauth2.googleapis.com/token",
+    }
+    path.write_text(json.dumps({"installed": installed, "web": installed}), encoding="utf-8")
+
+    with pytest.raises(ColabError, match="Google Desktop OAuth client JSON"):
+        resolve_desktop_config(path)
+
+
 @pytest.mark.parametrize("file_contents", [None, '{"web": {}}'])
 @pytest.mark.usefixtures("desktop_environment")
 def test_missing_or_invalid_oauth_json_does_not_fall_back_to_environment(

@@ -8,20 +8,19 @@ import logging
 import math
 import re
 import secrets
-import sys
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any
+from typing import Any
 from urllib.parse import SplitResult, urlencode, urlsplit, urlunsplit
 from uuid import uuid4
 
 import httpx
-from websockets.exceptions import WebSocketException
+from websockets.exceptions import InvalidStatus, WebSocketException
 from websockets.sync.client import ClientConnection, connect
 
-if TYPE_CHECKING:
-    from crux_client.colab_api import RuntimeConnection
+from crux_client.colab_api import ColabError, RuntimeConnection
 
 _PROXY_TOKEN_HEADER = "X-Colab-Runtime-Proxy-Token"
 _HTTP_TIMEOUT = 10.0
@@ -36,27 +35,78 @@ class JupyterProbeError(RuntimeError):
     """A credential-free failure from the owned Jupyter kernel checkpoint."""
 
 
-def probe_jupyter(connection: RuntimeConnection, *, timeout: float = 60.0) -> None:
+class _ProxyNotFound(JupyterProbeError):
+    """An HTTP 404, which Colab also uses for proxy credential rejection."""
+
+
+def probe_jupyter(
+    connection: RuntimeConnection,
+    *,
+    refresh_connection: Callable[[], RuntimeConnection] | None = None,
+    timeout: float = 60.0,
+) -> None:
     """Check ordinary execution, private password stdin, and kernel history."""
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("Jupyter probe timeout must be finite and positive")
-    base = _proxy_url(connection.url)
-    headers = {_PROXY_TOKEN_HEADER: connection.token}
-    kernels_url = urlunsplit(base._replace(path=f"{base.path.rstrip('/')}/api/kernels"))
-
-    with httpx.Client(headers=headers, timeout=_HTTP_TIMEOUT) as http:
-        kernel_id = _create_kernel(http, kernels_url)
-        kernel_url = f"{kernels_url}/{kernel_id}"
+    proxy = _RuntimeProxy(connection, refresh_connection)
+    with httpx.Client(follow_redirects=False, timeout=_HTTP_TIMEOUT) as http:
+        kernel_id = proxy.call(
+            lambda url, headers: _create_kernel(http, url, headers), _HTTP_TIMEOUT
+        )
+        deadline = time.monotonic() + timeout
+        original_error = None
         try:
-            _run_checkpoint(kernel_url, headers, timeout)
+            proxy.call(
+                lambda url, headers: _run_checkpoint(f"{url}/{kernel_id}", headers, deadline),
+                timeout,
+            )
+        except BaseException as error:
+            original_error = error
+            raise
         finally:
-            original_error = sys.exception()
             try:
-                _delete_kernel(http, kernel_url)
+                proxy.call(
+                    lambda url, headers: _delete_kernel(http, f"{url}/{kernel_id}", headers),
+                    _HTTP_TIMEOUT,
+                )
             except JupyterProbeError as cleanup_error:
                 if original_error is None:
                     raise
                 original_error.add_note(str(cleanup_error))
+
+
+@dataclass
+class _RuntimeProxy:
+    connection: RuntimeConnection
+    refresh: Callable[[], RuntimeConnection] | None
+
+    def call[T](self, action: Callable[[str, dict[str, str]], T], valid_for: float) -> T:
+        if self.refresh is None:
+            return action(*self._endpoint())
+        if (self.connection.expires_at - datetime.now(UTC)).total_seconds() <= valid_for:
+            self._refresh()
+        try:
+            return action(*self._endpoint())
+        except _ProxyNotFound:
+            old_endpoint = self.connection.url, self.connection.token
+            self._refresh()
+            if (self.connection.url, self.connection.token) == old_endpoint:
+                raise
+        return action(*self._endpoint())
+
+    def _refresh(self) -> None:
+        assert self.refresh is not None
+        try:
+            self.connection = self.refresh()
+        except ColabError as error:
+            raise JupyterProbeError(
+                f"Could not refresh Jupyter proxy credentials: {error}"
+            ) from None
+
+    def _endpoint(self) -> tuple[str, dict[str, str]]:
+        base = _proxy_url(self.connection.url)
+        url = urlunsplit(base._replace(path=f"{base.path.rstrip('/')}/api/kernels"))
+        return url, {_PROXY_TOKEN_HEADER: self.connection.token}
 
 
 def _proxy_url(url: str) -> SplitResult:
@@ -76,11 +126,14 @@ def _proxy_url(url: str) -> SplitResult:
     return base
 
 
-def _create_kernel(http: httpx.Client, url: str) -> str:
+def _create_kernel(http: httpx.Client, url: str, headers: dict[str, str]) -> str:
     try:
-        response = http.post(url, json={"name": "python3"})
+        response = http.post(url, headers=headers, json={"name": "python3"})
     except (httpx.RequestError, httpx.InvalidURL, ValueError):
         raise JupyterProbeError("Jupyter kernel creation request failed") from None
+    if response.status_code == 404:
+        # A received rejection differs from losing the response to a POST.
+        raise _ProxyNotFound("Jupyter kernel creation failed (HTTP 404)")
     if response.status_code != 201:
         raise JupyterProbeError(f"Jupyter kernel creation failed (HTTP {response.status_code})")
     try:
@@ -93,18 +146,20 @@ def _create_kernel(http: httpx.Client, url: str) -> str:
     return kernel_id
 
 
-def _delete_kernel(http: httpx.Client, url: str) -> None:
+def _delete_kernel(http: httpx.Client, url: str, headers: dict[str, str]) -> None:
     try:
-        response = http.delete(url)
-    except httpx.RequestError:
+        response = http.delete(url, headers=headers)
+    except (httpx.RequestError, httpx.InvalidURL, ValueError):
         raise JupyterProbeError("Jupyter kernel cleanup could not be confirmed") from None
+    if response.status_code == 404:
+        raise _ProxyNotFound("Jupyter kernel cleanup could not be confirmed (HTTP 404)")
     if response.status_code != 204:
         raise JupyterProbeError(
             f"Jupyter kernel cleanup could not be confirmed (HTTP {response.status_code})"
         )
 
 
-def _run_checkpoint(kernel_url: str, headers: dict[str, str], timeout: float) -> None:
+def _run_checkpoint(kernel_url: str, headers: dict[str, str], deadline: float) -> None:
     endpoint = urlsplit(kernel_url)
     session_id = uuid4().hex
     channels_url = urlunsplit(
@@ -114,21 +169,35 @@ def _run_checkpoint(kernel_url: str, headers: dict[str, str], timeout: float) ->
             query=urlencode({"session_id": session_id}),
         )
     )
-    deadline = time.monotonic() + timeout
     try:
-        with connect(
-            channels_url,
-            additional_headers=headers,
-            origin=f"https://{endpoint.netloc}",
-            logger=_WIRE_LOGGER,
-            open_timeout=min(timeout, _HTTP_TIMEOUT),
-            close_timeout=3,
-        ) as socket:
+        with _connect_channels(channels_url, endpoint.netloc, headers, deadline) as socket:
             _KernelProbe(socket, session_id, deadline).run()
     except TimeoutError:
         raise JupyterProbeError("Jupyter kernel checkpoint timed out") from None
     except (OSError, ValueError, WebSocketException):
         raise JupyterProbeError("Jupyter kernel channels connection failed") from None
+
+
+def _connect_channels(
+    url: str, host: str, headers: dict[str, str], deadline: float
+) -> ClientConnection:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError
+    try:
+        return connect(
+            url,
+            additional_headers=headers,
+            origin=f"https://{host}",
+            logger=_WIRE_LOGGER,
+            open_timeout=min(remaining, _HTTP_TIMEOUT),
+            close_timeout=3,
+        )
+    except InvalidStatus as error:
+        if error.response.status_code == 404:
+            # connect() completes the handshake before the probe can send a request.
+            raise _ProxyNotFound("Jupyter kernel channels connection failed (HTTP 404)") from None
+        raise
 
 
 @dataclass

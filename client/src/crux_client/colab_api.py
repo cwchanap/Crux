@@ -146,7 +146,6 @@ class ColabAPI:
 
     def _submit(self, allocation: Allocation, *, attempts: int) -> None:
         possibly_received = allocation._submitted
-        allocation._submitted = True
         for attempt in range(attempts):
             try:
                 operation = self._request(
@@ -157,6 +156,7 @@ class ColabAPI:
                         "requestId": allocation.request_id,
                     },
                     body={"runtimeSpec": allocation.runtime_spec},
+                    creating=allocation,
                 )
             except _RequestError as error:
                 if not error.retryable:
@@ -241,9 +241,13 @@ class ColabAPI:
         *,
         params: dict[str, str] | None = None,
         body: dict[str, Any] | None = None,
+        creating: Allocation | None = None,
     ) -> dict[str, Any]:
         headers = {"Authorization": f"Bearer {self._access_token()}"}
         try:
+            if creating is not None:
+                # Only a create handed to the transport needs idempotent recovery.
+                creating._submitted = True
             response = self._http.request(
                 method, _API_ROOT + path, headers=headers, params=params, json=body
             )
@@ -518,6 +522,8 @@ def resolve_desktop_config(oauth_client: Path | None = None) -> dict[str, Any]:
 def _read_desktop_config(path: Path) -> dict[str, Any]:
     try:
         config = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(config, dict) or "web" in config:
+            raise ValueError
         installed = config["installed"]
         if not all(
             isinstance(installed[key], str) and installed[key]

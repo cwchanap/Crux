@@ -158,6 +158,35 @@ def test_colab_ctrl_c_waits_for_create_operation_before_deleting() -> None:
     assert [method for method, _, _ in http.calls] == ["POST", "GET", "GET", "GET", "DELETE"]
 
 
+def test_colab_ctrl_c_before_create_transport_does_not_allocate_during_cleanup() -> None:
+    allocation = Allocation.new(T4)
+    http = HTTP()
+    token_reads = iter((KeyboardInterrupt(), ACCESS_TOKEN))
+
+    def access_token() -> str:
+        value = next(token_reads)
+        if isinstance(value, KeyboardInterrupt):
+            raise value
+        return value
+
+    api = ColabAPI(http, access_token, transport_error=OSError)
+    with pytest.raises(KeyboardInterrupt):
+        api.allocate(allocation)
+    assert api.release(allocation) is False
+    assert not http.calls
+
+
+def test_colab_ctrl_c_during_create_transport_recovers_the_same_request() -> None:
+    allocation = Allocation.new(T4)
+    api, http = _client(KeyboardInterrupt(), _finished(allocation), Response({}, 204, b""))
+
+    with pytest.raises(KeyboardInterrupt):
+        api.allocate(allocation)
+    assert api.release(allocation) is True
+    assert http.calls[0] == http.calls[1]
+    assert [method for method, _, _ in http.calls] == ["POST", "POST", "DELETE"]
+
+
 @pytest.mark.usefixtures("fast_clock")
 def test_colab_recovers_lost_create_response_with_the_same_ids() -> None:
     allocation = Allocation.new(T4)
