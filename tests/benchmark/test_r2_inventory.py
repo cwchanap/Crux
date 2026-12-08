@@ -536,7 +536,7 @@ def test_missing_r2_dependency_has_closed_install_hint(monkeypatch):
     assert_store_error(
         inventory.ensure_r2_dependency,
         "missing_optional_dependency",
-        "R2 support is not installed. Install it with uv pip install -e '.[r2]'.",
+        "Install R2 support with uv sync --locked --extra r2.",
     )
 
 

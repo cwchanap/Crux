@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "FastAPI server for drum audio transcription using Magenta"
 requires-python = "==3.12.*"
 dependencies = [
+    "crux-client",
     "fastapi>=0.100.0",
     "uvicorn[standard]>=0.23.0",
     "python-multipart>=0.0.6",
@@ -43,8 +44,20 @@ mlflow = ["mlflow-skinny>=3.16,<4"]
 
 [project.scripts]
 convert-checkpoint = "src.cli.convert:main"
-crux = "src.cli.main:main"
 freeze-separator-runtime = "src.cli.freeze_separator_runtime:main"
+
+[dependency-groups]
+transcribe = [
+    "crux-client",
+    "huggingface-hub",
+    "librosa>=0.10.0",
+    "muscriptor==0.3.0",
+    "numpy>=1.24.0",
+    "pretty-midi>=0.2.10",
+    # The locked pretty-midi imports pkg_resources without declaring setuptools.
+    "setuptools==80.9.0",
+    "soundfile>=0.12.1",
+]
 
 [build-system]
 requires = ["hatchling"]
@@ -67,6 +80,9 @@ dev-dependencies = [
     "pylint>=3.2.0",
     "pre-commit>=3.7.0",
 ]
+
+[tool.uv.sources]
+crux-client = { path = "client" }
 
 [tool.pylint.main]
 py-version = "3.12"

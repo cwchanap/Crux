@@ -40,14 +40,14 @@ def test_parse_set_def_text_accepts_markers_separators_spaces_case_and_quotes() 
     assert parsed.warnings == ()
 
 
-def test_parse_set_def_text_ignores_comments_and_unrelated_directives() -> None:
+def test_parse_set_def_text_preserves_title_and_ignores_comments() -> None:
     parser = _load_parser()
 
     parsed = parser.parse_set_def_text(
         "\n".join(
             [
                 "; #L1LABEL: commented out",
-                "#TITLE: ignored metadata",
+                '#TITLE: "Song; Part II"',
                 '#L3LABEL: "Expert; Edition" ; author comment',
                 "#L3FILE: finale.dtx ; chart comment",
                 "*L4LABEL: Ignored? no, this is a slot",
@@ -55,6 +55,7 @@ def test_parse_set_def_text_ignores_comments_and_unrelated_directives() -> None:
         )
     )
 
+    assert parsed.title == '"Song; Part II"'
     assert _slot_values(parsed) == [
         (1, None, None),
         (2, None, None),

@@ -4,19 +4,7 @@ from dataclasses import dataclass, field
 from functools import total_ordering
 from typing import Any
 
-
-@dataclass(frozen=True)
-class DtxEvent:
-    chart_id: str
-    measure: int
-    position: float
-    lane_id: str
-    note_id: str
-    source_order: int = 0
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "lane_id", self.lane_id.upper())
-        object.__setattr__(self, "note_id", self.note_id.upper())
+from crux_client.dtx_parser import DtxEvent as DtxEvent
 
 
 @total_ordering

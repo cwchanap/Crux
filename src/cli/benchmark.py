@@ -2309,7 +2309,7 @@ def validate_corpus(charts_dir: Path, predictions_dir: Path) -> None:
 @click.argument("dtx_path", type=click.Path(exists=True, path_type=Path))
 def inspect_dtx(dtx_path: Path) -> None:
     """Print parsed DTX chart metadata: event count, BPM, measure changes, and lane list."""
-    from src.benchmark.dtx_parser import parse_dtx_file
+    from crux_client.dtx_parser import parse_dtx_file
 
     chart = parse_dtx_file(dtx_path, chart_id=dtx_path.stem)
     lanes = sorted({event.lane_id for event in chart.events})

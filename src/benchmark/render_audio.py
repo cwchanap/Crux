@@ -8,8 +8,8 @@ from pathlib import Path
 
 import numpy as np
 import soundfile as sf
+from crux_client.dtx_parser import parse_dtx_file
 
-from src.benchmark.dtx_parser import parse_dtx_file
 from src.benchmark.models import BenchmarkEvent
 from src.benchmark.prepare import _select_chart
 from src.benchmark.taxonomy import DRUM_LANE_IDS

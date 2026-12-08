@@ -1,0 +1,175 @@
+from __future__ import annotations
+
+import json
+import shutil
+import warnings
+import wave
+from pathlib import Path
+from zipfile import ZipFile
+
+import pytest
+from crux_client import docker
+from crux_client.contract import (
+    DEFAULT_IMAGE,
+    DTXWEB_REVISION,
+    PACKAGE_MEMBERS,
+    RUN_ARTIFACTS,
+    RUN_SCHEMA,
+    JobSpec,
+    final_measure_for_audio,
+)
+from crux_client.validation import validate_package
+
+
+def _write_wav(path: Path, channels: int, frames: int) -> None:
+    with wave.open(str(path), "wb") as output:
+        output.setparams((channels, 2, 44100, 0, "NONE", "not compressed"))
+        output.writeframes(b"\x00" * channels * 2 * frames)
+
+
+@pytest.fixture
+def package(tmp_path: Path) -> tuple[Path, JobSpec]:
+    title = '"Title: 🎵 (live); tail"'
+    job = JobSpec("a" * 64, f"{title}.mp3", title, 137, DEFAULT_IMAGE)
+    report = {
+        "schema": RUN_SCHEMA,
+        "status": "success",
+        "job": job.to_dict(),
+        "source": {"sha256": job.source_sha256, "sample_rate": 44100, "decoded_frames": 22050},
+        "models": {
+            "spleeter": {"checkpoint_manifest_sha256": "b" * 64},
+            "muscriptor": {"checkpoint_sha256": "c" * 64},
+        },
+        "tempo": {"resolved_bpm": 137, "effective_bpm": 137, "method": "provided"},
+        "midi": {"resolution": 480, "initial_tempo_bpm": 137},
+        "converter": {
+            "revision": DTXWEB_REVISION,
+            "sha256": "d" * 64,
+            "bpm": 137,
+            "final_measure": 0,
+        },
+        "warnings": [],
+        "defaults": {"runtime": "docker"},
+        "stages": {"package": "success"},
+    }
+    (tmp_path / "run.json").write_bytes(json.dumps(report).encode())
+    (tmp_path / "pipeline.log").write_bytes(b"Pipeline complete\n")
+    (tmp_path / "set.def").write_text(
+        f"#TITLE: {title}\n#L1LABEL: Drums\n#L1FILE: chart.dtx\n", encoding="utf-8", newline="\n"
+    )
+    (tmp_path / "chart.dtx").write_text(
+        f"#TITLE: {title}\n#BPM: 137\n#WAV01: silence.wav\n#WAV02: bgm.wav\n"
+        "#00001: 02000000\n#00002: 1\n#00011: 00010000\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    (tmp_path / "drums.mid").write_bytes(
+        b"MThd\x00\x00\x00\x06\x00\x00\x00\x01\x01\xe0MTrk\x00\x00\x00\x04\x00\xff\x2f\x00"
+    )
+    _write_wav(tmp_path / "bgm.wav", channels=2, frames=22050)
+    _write_wav(tmp_path / "silence.wav", channels=1, frames=4410)
+    with ZipFile(tmp_path / "package.zip", "w") as archive:
+        for name in PACKAGE_MEMBERS:
+            archive.write(tmp_path / name, name)
+    return tmp_path, job
+
+
+def test_validate_package_accepts_fixed_members_and_report(package: tuple[Path, JobSpec]) -> None:
+    output, job = package
+    assert validate_package(output, job=job)["job"] == job.to_dict()
+
+
+def test_validate_package_checks_job_identity(package: tuple[Path, JobSpec]) -> None:
+    output, job = package
+    other = JobSpec("e" * 64, job.source_name, job.title, job.bpm, job.image)
+    with pytest.raises(ValueError, match="does not match the requested transcription"):
+        validate_package(output, job=other)
+
+
+@pytest.mark.parametrize(
+    ("name", "old", "new", "expected"),
+    [
+        ("chart.dtx", b"#00001: 02000000", b"#00001: 00020000", "at the start of measure zero"),
+        ("chart.dtx", b"#00002: 1", b"#00102: 1", "final measure-length marker"),
+        ("chart.dtx", b"#00011: 00010000", b"#00011: 00020000", "drum notes must reference"),
+        ("chart.dtx", b"#00011: 00010000", b"#00011: 0001000000", "outside the 1/192 grid"),
+        ("set.def", b"chart.dtx", b"../chart.dtx", "Drums chart reference"),
+    ],
+)
+def test_validate_package_rejects_bad_chart_references(
+    package: tuple[Path, JobSpec], name: str, old: bytes, new: bytes, expected: str
+) -> None:
+    output, job = package
+    path = output / name
+    path.write_bytes(path.read_bytes().replace(old, new))
+    with pytest.raises(ValueError, match=expected):
+        validate_package(output, job=job)
+
+
+def test_validate_package_streams_wav_contents(package: tuple[Path, JobSpec]) -> None:
+    output, job = package
+    mix = output / "bgm.wav"
+    mix.write_bytes(mix.read_bytes()[:-4])
+    with pytest.raises(ValueError, match="truncated PCM16 WAV data"):
+        validate_package(output, job=job)
+
+
+def test_validate_package_checks_silence_samples(package: tuple[Path, JobSpec]) -> None:
+    output, job = package
+    silence = output / "silence.wav"
+    silence.write_bytes(silence.read_bytes()[:-1] + b"\x01")
+    with pytest.raises(ValueError, match="nonzero samples"):
+        validate_package(output, job=job)
+
+
+def test_validate_package_rejects_duplicate_zip_member(package: tuple[Path, JobSpec]) -> None:
+    output, job = package
+    with ZipFile(output / "package.zip", "a") as archive, warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        archive.write(output / "set.def", "set.def")
+    with pytest.raises(ValueError, match="exactly the five package files"):
+        validate_package(output, job=job)
+
+
+def test_validate_package_checks_that_zip_matches_output(package: tuple[Path, JobSpec]) -> None:
+    output, job = package
+    midi = output / "drums.mid"
+    midi.write_bytes(midi.read_bytes()[:-1] + b"\x01")
+    with pytest.raises(ValueError, match="ZIP member differs from output file: drums.mid"):
+        validate_package(output, job=job)
+
+
+def test_docker_client_publishes_only_validated_output(
+    package: tuple[Path, JobSpec], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prepared, job = package
+    output = prepared / "output"
+    cache = prepared / "cache"
+
+    def controlled_worker(
+        actual_job: JobSpec, source: Path, staging: Path, cache: Path, spec: Path
+    ) -> None:
+        assert actual_job == JobSpec.read(spec) == job
+        for name in RUN_ARTIFACTS:
+            shutil.copyfile(prepared / name, staging / name)
+
+    monkeypatch.setattr(docker, "_require_local_docker", lambda: None)
+    monkeypatch.setattr(docker, "_cache_directory", lambda: cache)
+    monkeypatch.setattr(docker, "_run_container", controlled_worker)
+    docker.run_docker(job, prepared / "test.mp3", output)
+    assert {file.name for file in output.iterdir()} == set(RUN_ARTIFACTS)
+
+    (prepared / "drums.mid").write_bytes(b"bad midi")
+    failed_output = prepared / "failed-output"
+    with pytest.raises(ValueError, match="ZIP member"):
+        docker.run_docker(job, prepared / "test.mp3", failed_output)
+    assert {file.name for file in failed_output.iterdir()} == {"run.json", "pipeline.log"}
+    failed_report = json.loads((failed_output / "run.json").read_bytes())
+    assert failed_report["status"] == "failed"
+    assert failed_report["client"]["worker_status"] == "success"
+
+
+def test_audio_measure_uses_unrounded_mix_length_with_barline_snap() -> None:
+    assert final_measure_for_audio(3_276_000, 42) == 12
+    assert final_measure_for_audio(3_276_001, 42) == 13
+    assert final_measure_for_audio(44_100 * 2 * 1000, 120) == 999
