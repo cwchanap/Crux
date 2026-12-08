@@ -73,9 +73,7 @@ RunIdFactory = Callable[[], str]
 
 _SAFE_MESSAGES: dict[ErrorCode, str] = {
     "invalid_config": "R2 synchronization configuration is invalid.",
-    "missing_optional_dependency": (
-        "R2 support is not installed. Install it with uv pip install -e '.[r2]'."
-    ),
+    "missing_optional_dependency": ("Install R2 support with uv sync --locked --extra r2."),
     "missing_credentials": "No usable R2 credentials were resolved.",
     "auth_failed": "R2 rejected the resolved credentials.",
     "bucket_inaccessible": "The configured R2 bucket is inaccessible.",

@@ -95,6 +95,8 @@ def test_bgm_and_playable_events_share_one_timing_map():
     playable_time = dtx_events_to_chart_time_events(chart)[0].time_sec
 
     assert bgm_time == playable_time == 3.0
+    assert timing_map.measure_end_sec(1) == 3.0
+    assert timing_map.measure_end_sec(2) == 4.0
 
 
 def test_bpm_change_affects_following_segments():

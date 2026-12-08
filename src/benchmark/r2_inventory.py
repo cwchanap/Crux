@@ -22,9 +22,7 @@ from src.benchmark.r2_corpus_models import (
     parse_etag,
 )
 
-_MISSING_DEPENDENCY_MESSAGE = (
-    "R2 support is not installed. Install it with uv pip install -e '.[r2]'."
-)
+_MISSING_DEPENDENCY_MESSAGE = "Install R2 support with uv sync --locked --extra r2."
 _MESSAGES: dict[ErrorCode, str] = {
     "missing_optional_dependency": _MISSING_DEPENDENCY_MESSAGE,
     "missing_credentials": "No usable R2 credentials were resolved.",

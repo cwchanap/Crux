@@ -32,6 +32,8 @@ from pathlib import Path, PurePosixPath
 from typing import Literal, get_args
 
 import soundfile as sf
+from crux_client.dtx_parser import DtxBgmEvent, ParsedDtxChart
+from crux_client.timing import DtxTimingMap
 
 from src.benchmark.backend_identity import (
     StrictJsonError,
@@ -39,11 +41,9 @@ from src.benchmark.backend_identity import (
     strict_json_loads,
 )
 from src.benchmark.corpus_manifest import publish_immutable_bytes
-from src.benchmark.dtx_parser import DtxBgmEvent, ParsedDtxChart
 from src.benchmark.inventory_object_keys import resolve_inventory_object_key
 from src.benchmark.r2_corpus_models import MAX_SIMFILE_ID, RemoteObject
 from src.benchmark.reference_chart_manifest import ReferenceChartRowView
-from src.benchmark.timing import DtxTimingMap
 
 #: Canonical schema id for one bounded native reference event per JSONL row.
 REFERENCE_EVENT_SCHEMA = "crux.dtx-reference-event/v1"

@@ -58,6 +58,8 @@ from types import MappingProxyType
 from typing import Literal, get_args
 
 import soundfile as sf
+from crux_client.dtx_parser import ParsedDtxChart, parse_dtx_bytes
+from crux_client.timing import DtxTimingMap, build_dtx_timing_map
 
 from src.benchmark.backend_identity import StrictJsonError, require_sha256, strict_json_loads
 from src.benchmark.corpus_cache import (
@@ -76,7 +78,6 @@ from src.benchmark.corpus_manifest import (
     publish_manifest,
     render_manifest,
 )
-from src.benchmark.dtx_parser import ParsedDtxChart, parse_dtx_bytes
 from src.benchmark.durability import ensure_durable_directory
 from src.benchmark.r2_corpus_models import (
     MAX_SIMFILE_ID,
@@ -107,7 +108,6 @@ from src.benchmark.reference_timing import (
     resolve_bgm_reference_groups,
     select_bgm_reference,
 )
-from src.benchmark.timing import DtxTimingMap, build_dtx_timing_map
 
 #: Canonical schema id for the derived reference-timing manifest rows.
 REFERENCE_TIMING_MANIFEST_SCHEMA = "crux.reference-timing-manifest/v1"

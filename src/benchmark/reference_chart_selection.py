@@ -7,15 +7,16 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Literal
 
+from crux_client.dtx_parser import ParsedDtxChart, parse_dtx_bytes
+from crux_client.set_def_parser import ParsedSetDef, parse_set_def_bytes
+
 from src.benchmark.backend_identity import StrictJsonError, strict_json_loads
 from src.benchmark.chart_names import CHART_FILENAME_PRIORITY
 from src.benchmark.corpus_cache import is_chart_key, is_set_def_key, read_verified_cache_body
 from src.benchmark.corpus_manifest import ManifestRowView
-from src.benchmark.dtx_parser import ParsedDtxChart, parse_dtx_bytes
 from src.benchmark.inventory_object_keys import resolve_inventory_object_key
 from src.benchmark.mapping import DRUM_LANE_IDS
 from src.benchmark.r2_corpus_models import MAX_SIMFILE_ID, RemoteObject
-from src.benchmark.set_def_parser import ParsedSetDef, parse_set_def_bytes
 
 SelectionStatus = Literal["selected", "quarantined"]
 

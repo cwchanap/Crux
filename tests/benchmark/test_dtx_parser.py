@@ -1,8 +1,8 @@
 from pathlib import Path
 
 import pytest
+from crux_client import dtx_parser as dtx_parser_module
 
-from src.benchmark import dtx_parser as dtx_parser_module
 from src.benchmark.dtx_parser import parse_dtx_file, parse_dtx_text
 
 
@@ -178,7 +178,7 @@ def test_parse_file_decodes_shift_jis(tmp_path: Path):
 def test_parse_preserves_semicolons_in_string_value_headers():
     text = "\n".join(
         [
-            "#TITLE: Song; Part II",
+            '#TITLE: "Song; Part II"',
             "#ARTIST: Band; feat. Singer",
             "#WAV01: kick;snare.wav",
             "#BPM: 120",
@@ -188,6 +188,7 @@ def test_parse_preserves_semicolons_in_string_value_headers():
     chart = parse_dtx_text(text, chart_id="semicolons")
 
     assert chart.title == "Song; Part II"
+    assert chart.title_text == '"Song; Part II"'
     assert chart.artist == "Band; feat. Singer"
     assert chart.wav_table == {"01": "kick;snare.wav"}
 
