@@ -9,8 +9,11 @@ from importlib import metadata
 from pathlib import Path
 
 from crux_client.contract import (
+    DEFAULT_CPU_IMAGE,
+    DEFAULT_DEVICE,
     DEFAULT_IMAGE,
     DEFAULT_RUNTIME,
+    DEVICES,
     JobSpec,
     hash_file,
     normalize_title,
@@ -43,12 +46,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not input_path.is_file():
             raise ValueError(f"input audio file does not exist: {input_path}")
         source = input_path.resolve(strict=True)
+        image = options.image
+        if image is None:
+            image = DEFAULT_CPU_IMAGE if options.device == "cpu" else DEFAULT_IMAGE
         job = JobSpec(
             source_sha256=hash_file(source),
             source_name=input_path.name,
             title=normalize_title(input_path.stem),
             bpm=options.bpm,
-            image=options.image,
+            image=image,
+            device=options.device,
         )
         output = options.output.resolve()
         run_docker(job, source, output)
@@ -99,7 +106,14 @@ def _argument_parser() -> argparse.ArgumentParser:
     )
     transcribe.add_argument("--runtime", choices=(DEFAULT_RUNTIME,), default=DEFAULT_RUNTIME)
     transcribe.add_argument(
-        "--image", default=DEFAULT_IMAGE, help=f"Docker image (default: {DEFAULT_IMAGE})"
+        "--device",
+        choices=DEVICES,
+        default=DEFAULT_DEVICE,
+        help="model execution device (default: cuda)",
+    )
+    transcribe.add_argument(
+        "--image",
+        help=f"Docker image (defaults: {DEFAULT_IMAGE} for CUDA, {DEFAULT_CPU_IMAGE} for CPU)",
     )
     return parser
 

@@ -1,40 +1,47 @@
 import json
+import os
 import shutil
 import wave
 from pathlib import Path
 from types import SimpleNamespace
 
-from crux_client.contract import DEFAULT_IMAGE, JobSpec, hash_file
+import pytest
+from crux_client.contract import DEFAULT_CPU_IMAGE, DEFAULT_IMAGE, JobSpec, hash_file
 from crux_client.validation import validate_package
 
 from src.benchmark.backends.base import NativeEvent
 from src.transcribe import __main__ as worker
 
 
-def _configure_job(tmp_path, monkeypatch):
+def _configure_job(tmp_path, monkeypatch, device="cuda"):
     source = tmp_path / "title! (2026).mp3"
     source.write_bytes(b"controlled input")
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("NUMBA_CACHE_DIR", str(tmp_path / "numba"))
-    job = JobSpec(hash_file(source), source.name, source.stem, 150.0, DEFAULT_IMAGE)
+    image = DEFAULT_CPU_IMAGE if device == "cpu" else DEFAULT_IMAGE
+    job = JobSpec(hash_file(source), source.name, source.stem, 150.0, image, device=device)
     return job, source, tmp_path / "output", tmp_path / "cache", Path("isolated-spleeter")
 
 
-def test_worker_runs_shared_validator_before_final_success(tmp_path, monkeypatch):
-    job, source, output, cache, spleeter = _configure_job(tmp_path, monkeypatch)
+@pytest.mark.parametrize("device", ["cuda", "cpu"])
+def test_worker_runs_shared_validator_before_final_success(tmp_path, monkeypatch, device):
+    job, source, output, cache, spleeter = _configure_job(tmp_path, monkeypatch, device)
     monkeypatch.setenv("HF_HOME", str(tmp_path / "shared-hub"))
-    lock = SimpleNamespace(checkpoint_variant="medium", device="cuda", dtype="float32")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    lock = SimpleNamespace(checkpoint_variant="medium", device=device, dtype="float32")
 
-    def prepare_runtime(*, model_cache, spleeter_python, log):
+    def prepare_runtime(*, model_cache, spleeter_python, device, log):
         assert model_cache == cache and spleeter_python == spleeter
+        assert device == job.device
+        assert os.environ["CUDA_VISIBLE_DEVICES"] == ("-1" if device == "cpu" else "0")
         assert not (tmp_path / "shared-hub").exists()
         source.write_bytes(b"changed after the worker verified the input copy")
         log("controlled model verification\rmodel cache ready")
         return SimpleNamespace(
             muscriptor_lock=lock,
             checkpoint_path=cache / "muscriptor",
-            spleeter_model={"checkpoint_manifest_sha256": "a" * 64},
-            muscriptor_model={"checkpoint_sha256": "b" * 64},
+            spleeter_model={"checkpoint_manifest_sha256": "a" * 64, "device": device},
+            muscriptor_model={"checkpoint_sha256": "b" * 64, "device": device},
             separate=separate,
         )
 
@@ -78,6 +85,7 @@ def test_worker_runs_shared_validator_before_final_success(tmp_path, monkeypatch
     monkeypatch.setattr(worker, "validate_package", check_package)
 
     assert worker.run_job(job, source, output, cache, spleeter) == 0
+    assert os.environ["CUDA_VISIBLE_DEVICES"] == "0"
     report = validate_package(output, job=job)
     assert set(report["stages"].values()) == {"success"}
     assert report["tempo"] == {"resolved_bpm": 150.0, "method": "provided", "effective_bpm": 150.0}
@@ -91,7 +99,7 @@ def test_worker_records_redacted_preflight_failure_before_decoding(tmp_path, mon
     sentinel = "controlled-secret-should-never-appear"
     monkeypatch.setenv("HF_TOKEN", sentinel)
 
-    def prepare_runtime(*, model_cache, spleeter_python, log):
+    def prepare_runtime(*, model_cache, spleeter_python, device, log):
         log(f"preflight log for {sentinel}")
         raise RuntimeError(f"controlled failure for {sentinel}")
 

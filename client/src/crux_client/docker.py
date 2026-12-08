@@ -153,8 +153,6 @@ def _create_args(
         f"{_OWNER_LABEL}={owner}",
         "--platform",
         "linux/amd64",
-        "--gpus",
-        "all",
         "--init",
         "--env",
         "HOME=/tmp/crux-home",
@@ -171,6 +169,8 @@ def _create_args(
         "--mount",
         _bind(cache, "/cache"),
     ]
+    if job.device == "cuda":
+        args.extend(("--gpus", "all"))
     if sys.platform.startswith("linux"):
         args.extend(("--user", f"{os.getuid()}:{os.getgid()}"))
     if "HF_TOKEN" in os.environ:

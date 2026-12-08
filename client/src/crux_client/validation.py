@@ -13,6 +13,7 @@ from typing import Any
 
 from crux_client.contract import (
     DEFAULT_BPM,
+    DEFAULT_DEVICE,
     DTXWEB_REVISION,
     MAX_MEASURE,
     MIDI_RESOLUTION,
@@ -89,6 +90,11 @@ def _validate_report(report: Any, job: JobSpec | None) -> tuple[JobSpec, int, fl
         muscriptor.get("checkpoint_sha256")
     ):
         raise ValueError("invalid report model identities")
+    if any(
+        model.get("device", DEFAULT_DEVICE) != reported_job.device
+        for model in (spleeter, muscriptor)
+    ):
+        raise ValueError("reported model device differs from the job")
 
     tempo = _object(record.get("tempo"), "tempo")
     resolved_bpm = validate_bpm(tempo.get("resolved_bpm"))

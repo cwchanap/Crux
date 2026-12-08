@@ -65,7 +65,7 @@ def _check_writable(directory: Path) -> None:
 
 
 @contextmanager
-def _configure_job_cache(work: Path, model_cache: Path) -> Iterator[None]:
+def _configure_job_cache(work: Path, model_cache: Path, device: str) -> Iterator[None]:
     hub = work / "huggingface"
     numba = Path(os.environ.get("NUMBA_CACHE_DIR") or work / "numba")
     for directory in (model_cache, Path.home(), hub, numba):
@@ -78,6 +78,8 @@ def _configure_job_cache(work: Path, model_cache: Path) -> Iterator[None]:
         "HF_TOKEN_PATH": str(hub / "token"),
         "NUMBA_CACHE_DIR": str(numba),
     }
+    if device == "cpu":
+        settings["CUDA_VISIBLE_DEVICES"] = "-1"
     previous = {key: os.environ.get(key) for key in settings}
     os.environ.update(settings)
     try:
@@ -112,7 +114,9 @@ def _run_pipeline(
             raise ValueError("Input SHA-256 differs from the job")
 
     with _stage(stages, "preflight", log):
-        runtime = prepare_runtime(model_cache=model_cache, spleeter_python=spleeter_python, log=log)
+        runtime = prepare_runtime(
+            model_cache=model_cache, spleeter_python=spleeter_python, device=job.device, log=log
+        )
         report["models"] = {
             "spleeter": runtime.spleeter_model,
             "muscriptor": runtime.muscriptor_model,
@@ -217,7 +221,7 @@ def run_job(
         try:
             with TemporaryDirectory(prefix="crux-job-") as temporary:
                 work = Path(temporary)
-                with _configure_job_cache(work, model_cache):
+                with _configure_job_cache(work, model_cache, job.device):
                     _run_pipeline(
                         job, source, output, model_cache, spleeter_python, work, report, log
                     )

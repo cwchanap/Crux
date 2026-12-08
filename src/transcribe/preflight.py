@@ -1,4 +1,4 @@
-"""Verify model caches and CUDA support for the batch transcription worker."""
+"""Verify model caches and the selected device for the batch worker."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from src.audio_io import SAMPLE_RATE
@@ -38,17 +38,24 @@ from src.processes import (
 _ROOT = Path(__file__).resolve().parents[2]
 _SPLEETER_MANIFEST = _ROOT / "runtime/separators/spleeter/checkpoint.json"
 _SPLEETER_SCRIPT = Path(__file__).with_name("spleeter_worker.py")
-_CUDA_TIMEOUT = 120.0
-_TORCH_CUDA_PROBE = """
+_DEVICE_TIMEOUT = 120.0
+_TORCH_PROBE = """
+import sys
+
 import torch
 
-if not torch.cuda.is_available():
+device = sys.argv[1]
+if device == 'cuda' and not torch.cuda.is_available():
     raise SystemExit('MuScriptor PyTorch cannot see an NVIDIA GPU.')
-x = torch.ones((2, 2), device='cuda', dtype=torch.float32)
-if (x @ x)[0, 0].item() != 2.0:
-    raise SystemExit('MuScriptor PyTorch CUDA computation failed.')
-print(f'MuScriptor PyTorch {torch.__version__} CUDA {torch.version.cuda} verified on '
-      f'{torch.cuda.get_device_name()}')
+x = torch.ones((2, 2), device=device, dtype=torch.float32)
+output = x @ x
+if output.device.type != device or output[0, 0].item() != 2.0:
+    raise SystemExit(f'MuScriptor PyTorch {device.upper()} computation failed.')
+if device == 'cuda':
+    label = f'CUDA {torch.version.cuda} verified on {torch.cuda.get_device_name()}'
+else:
+    label = 'CPU verified'
+print(f'MuScriptor PyTorch {torch.__version__} {label}')
 """
 
 
@@ -93,13 +100,22 @@ class PreparedRuntime:
 
 
 def prepare_runtime(
-    *, model_cache: Path, spleeter_python: Path, log: Callable[[str], None] | None = None
+    *,
+    model_cache: Path,
+    spleeter_python: Path,
+    device: str = "cuda",
+    log: Callable[[str], None] | None = None,
 ) -> PreparedRuntime:
-    """Fail early on missing credentials, verify caches, then probe both CUDA runtimes."""
+    """Fail early on missing credentials, verify caches, then probe the selected device."""
+    if device not in ("cuda", "cpu"):
+        raise ValueError("Transcription device must be cuda or cpu")
     model_cache = model_cache.absolute()
     # Preserve the path through the venv instead of resolving its Python symlink.
     spleeter_python = spleeter_python.absolute()
     lock = load_muscriptor_model_lock(_ROOT / DEFAULT_MODEL_LOCK_PATH)
+    if lock.device != device:
+        # Preserve the pinned checkpoint and settings while selecting the job's device.
+        lock = replace(lock, device=device)
     manifest_bytes = _SPLEETER_MANIFEST.read_bytes()
     manifest = json.loads(manifest_bytes)
     expected_spleeter = tuple(SeparatorModelFile(**item) for item in manifest["model_files"])
@@ -137,8 +153,8 @@ def prepare_runtime(
         if not missing_muscriptor:
             _prepare_muscriptor(lock, checkpoint_path, download=False)
 
-        environment = _make_spleeter_environment(spleeter_python, spleeter_root, manifest)
-        _verify_cuda(spleeter_python, environment, log=log)
+        environment = _make_spleeter_environment(spleeter_python, spleeter_root, manifest, device)
+        _verify_device(spleeter_python, environment, device, log=log)
         if missing_muscriptor:
             _prepare_muscriptor(lock, checkpoint_path, download=True)
         if missing_spleeter:
@@ -147,6 +163,15 @@ def prepare_runtime(
                 _get_spleeter_checkpoint(
                     spleeter_python, {**environment, "MODEL_PATH": str(staged_root)}, log=log
                 )
+                # The official release includes this macOS metadata sidecar. Remove it
+                # only from a fresh extraction and verify every remaining entry as usual.
+                sidecar = staged_root / "4stems" / "._checkpoint"
+                if (
+                    not sidecar.parent.is_symlink()
+                    and not sidecar.is_symlink()
+                    and sidecar.is_file()
+                ):
+                    sidecar.unlink()
                 _verify_spleeter_cache(staged_root, expected_spleeter, repair_path=spleeter_root)
                 os.replace(staged_root, spleeter_root)
         else:
@@ -170,7 +195,7 @@ def prepare_runtime(
         spleeter_model={
             **manifest,
             "checkpoint_manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
-            "device": "cuda",
+            "device": device,
         },
         spleeter_python=spleeter_python,
         spleeter_environment=environment,
@@ -210,44 +235,56 @@ def _prepare_muscriptor(
 
 
 def _make_spleeter_environment(
-    python: Path, model_root: Path, manifest: dict[str, object]
+    python: Path, model_root: Path, manifest: dict[str, object], device: str
 ) -> dict[str, str]:
-    environment = build_spleeter_environment(python, model_root)
+    if device == "cpu":
+        environment = isolated_python_environment()
+        environment.pop("HF_TOKEN", None)
+        environment.update(MODEL_PATH=str(model_root), CUDA_VISIBLE_DEVICES="-1")
+    else:
+        environment = build_spleeter_environment(python, model_root)
     environment.update(
         GITHUB_HOST="https://github.com",
         GITHUB_REPOSITORY="deezer/spleeter",
         GITHUB_RELEASE=str(manifest["model_release"]),
         SPLEETER_PACKAGE_VERSION=str(manifest["package_version"]),
+        SPLEETER_DEVICE=device,
     )
     return environment
 
 
-def _verify_cuda(
+def _verify_device(
     spleeter_python: Path,
     spleeter_environment: dict[str, str],
+    device: str,
     *,
     log: Callable[[str], None] | None,
 ) -> None:
-    recommendation = "Check the NVIDIA driver, Container Toolkit and GPU passthrough."
+    torch_environment = isolated_python_environment()
+    torch_environment.pop("HF_TOKEN", None)
+    if device == "cpu":
+        torch_environment["CUDA_VISIBLE_DEVICES"] = "-1"
     try:
-        torch_environment = isolated_python_environment()
-        torch_environment.pop("HF_TOKEN", None)
         _run_checked(
-            [sys.executable, "-I", "-u", "-c", _TORCH_CUDA_PROBE],
+            [sys.executable, "-I", "-u", "-c", _TORCH_PROBE, device],
             env=torch_environment,
             log=log,
-            action="MuScriptor PyTorch CUDA preflight",
-            timeout=_CUDA_TIMEOUT,
+            action=f"MuScriptor PyTorch {device.upper()} preflight",
+            timeout=_DEVICE_TIMEOUT,
         )
         _run_checked(
-            [str(spleeter_python), "-I", "-u", str(_SPLEETER_SCRIPT), "gpu"],
+            [str(spleeter_python), "-I", "-u", str(_SPLEETER_SCRIPT), "probe"],
             env=spleeter_environment,
             log=log,
-            action="Spleeter TensorFlow CUDA preflight",
-            timeout=_CUDA_TIMEOUT,
+            action=f"Spleeter TensorFlow {device.upper()} preflight",
+            timeout=_DEVICE_TIMEOUT,
         )
     except RuntimePreflightError as error:
-        raise RuntimePreflightError(f"{error} {recommendation}") from None
+        if device == "cuda":
+            raise RuntimePreflightError(
+                f"{error} Check the NVIDIA driver, Container Toolkit and GPU passthrough."
+            ) from None
+        raise
 
 
 def _get_spleeter_checkpoint(

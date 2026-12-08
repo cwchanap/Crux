@@ -18,7 +18,10 @@ SAMPLE_RATE = 44_100
 MIDI_RESOLUTION = 480
 DEFAULT_BPM = 120.0
 DEFAULT_RUNTIME = "docker"
+DEFAULT_DEVICE = "cuda"
+DEVICES = (DEFAULT_DEVICE, "cpu")
 DEFAULT_IMAGE = "crux-transcribe:local"
+DEFAULT_CPU_IMAGE = "crux-transcribe:cpu"
 DTXWEB_REVISION = "2e5c132890c0196eec9ab45ce17d0f24baeb3f5e"
 MAX_MEASURE = 999
 _AUDIO_SUFFIXES = frozenset({".mp3", ".m4a"})
@@ -74,6 +77,7 @@ class JobSpec:
     title: str
     bpm: float | None
     image: str
+    device: str = DEFAULT_DEVICE
 
     def __post_init__(self) -> None:
         if not is_sha256(self.source_sha256):
@@ -85,6 +89,8 @@ class JobSpec:
             raise ValueError("job title does not match the normalized input name")
         if self.bpm is not None:
             object.__setattr__(self, "bpm", validate_bpm(self.bpm))
+        if self.device not in DEVICES:
+            raise ValueError("device must be cuda or cpu")
         if not isinstance(self.image, str) or not re.fullmatch(
             r"[a-zA-Z0-9][a-zA-Z0-9._:/@-]*", self.image
         ):
