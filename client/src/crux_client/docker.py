@@ -62,15 +62,43 @@ def _reserve_output(output: Path) -> Path:
 def _publish(staging: Path, output: Path, names: tuple[str, ...]) -> None:
     if set(output.iterdir()) != {staging}:
         raise ValueError(f"output directory changed during transcription: {output}")
-    published = []
+    candidates: dict[str, os.stat_result] = {}
     try:
         for name in names:
-            (staging / name).rename(output / name)
-            published.append(name)
+            source = staging / name
+            # Ctrl-C can arrive after the system call returns but before Python
+            # resumes. Record the identity before the destination can appear.
+            candidates[name] = source.lstat()
+            try:
+                _publish_file(source, output / name)
+            except FileExistsError:
+                del candidates[name]
+                raise
     except (OSError, KeyboardInterrupt):
-        for name in reversed(published):
-            (output / name).rename(staging / name)
+        for name, identity in reversed(candidates.items()):
+            destination = output / name
+            try:
+                if not os.path.samestat(identity, destination.lstat()):
+                    continue
+                if os.name == "nt":
+                    destination.rename(staging / name)
+                else:
+                    destination.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                print(f"crux: could not roll back {destination}: {error}", file=sys.stderr)
         raise
+
+
+def _publish_file(source: Path, destination: Path) -> None:
+    if os.name == "nt":
+        # Windows rename fails atomically if the destination exists.
+        source.rename(destination)
+    else:
+        # POSIX rename replaces existing files. Exclusive linking publishes the
+        # complete file and keeps the staged original available for rollback.
+        os.link(source, destination)
 
 
 def _publish_failure_evidence(staging: Path, output: Path, error: BaseException) -> None:
@@ -99,8 +127,24 @@ def _publish_failure_evidence(staging: Path, output: Path, error: BaseException)
     if evidence:
         try:
             _publish(staging, output, tuple(evidence))
-        except (OSError, ValueError) as publish_error:
-            print(f"crux: could not preserve run diagnostics: {publish_error}", file=sys.stderr)
+        except (OSError, ValueError):
+            diagnostics = None
+            try:
+                diagnostics = Path(tempfile.mkdtemp(prefix="crux-diagnostics-", dir=output))
+                for name in evidence:
+                    with (
+                        (staging / name).open("rb") as source,
+                        (diagnostics / name).open("xb") as target,
+                    ):
+                        shutil.copyfileobj(source, target)
+            except OSError as publish_error:
+                details = f" in {diagnostics}" if diagnostics is not None else ""
+                print(
+                    f"crux: could not preserve all run diagnostics{details}: {publish_error}",
+                    file=sys.stderr,
+                )
+            else:
+                print(f"crux: run diagnostics written to {diagnostics}", file=sys.stderr)
 
 
 def _cache_directory() -> Path:

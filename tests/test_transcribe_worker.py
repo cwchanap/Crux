@@ -1,6 +1,7 @@
 import json
 import os
 import shutil
+import warnings
 import wave
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,11 +24,16 @@ def _configure_job(tmp_path, monkeypatch, device="cuda"):
     return job, source, tmp_path / "output", tmp_path / "cache", Path("isolated-spleeter")
 
 
-@pytest.mark.parametrize("device", ["cuda", "cpu"])
-def test_worker_runs_shared_validator_before_final_success(tmp_path, monkeypatch, device):
+@pytest.mark.parametrize(("device", "fails"), [("cuda", False), ("cpu", False), ("cpu", True)])
+def test_worker_preserves_inference_warnings_and_validates_success(
+    tmp_path, monkeypatch, capsys, device, fails
+):
     job, source, output, cache, spleeter = _configure_job(tmp_path, monkeypatch, device)
     monkeypatch.setenv("HF_HOME", str(tmp_path / "shared-hub"))
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    token = "controlled-secret-should-never-appear"
+    monkeypatch.setenv("HF_TOKEN", token)
+    message = "chunk 4 (seek=20.0s) did not emit EOS within 2000 tokens"
     lock = SimpleNamespace(checkpoint_variant="medium", device=device, dtype="float32")
 
     def prepare_runtime(*, model_cache, spleeter_python, device, log):
@@ -68,6 +74,9 @@ def test_worker_runs_shared_validator_before_final_success(tmp_path, monkeypatch
         def transcribe(self, audio):
             assert audio.source_audio_sha256 == job.source_sha256
             assert audio.input_audio_sha256 != job.source_sha256
+            warnings.warn(f"{message} ({token})", RuntimeWarning, stacklevel=2)
+            if fails:
+                raise RuntimeError("controlled inference failure")
             return SimpleNamespace(
                 events=(NativeEvent(0.025, "drums:midi_36", None, 36, {}, None, None),)
             )
@@ -84,13 +93,30 @@ def test_worker_runs_shared_validator_before_final_success(tmp_path, monkeypatch
     monkeypatch.setattr(worker, "MuscriptorBackend", FakeBackend)
     monkeypatch.setattr(worker, "validate_package", check_package)
 
-    assert worker.run_job(job, source, output, cache, spleeter) == 0
+    previous_showwarning = warnings.showwarning
+    assert worker.run_job(job, source, output, cache, spleeter) == int(fails)
+    assert warnings.showwarning is previous_showwarning
     assert os.environ["CUDA_VISIBLE_DEVICES"] == "0"
+    report_text = (output / "run.json").read_text(encoding="utf-8")
+    log = (output / "pipeline.log").read_text(encoding="utf-8")
+    report = json.loads(report_text)
+    warning = f"MuScriptor RuntimeWarning: {message} ([redacted])"
+    assert warning in report["warnings"]
+    assert f"warning: {warning}" in log
+    console = capsys.readouterr()
+    assert f"warning: {warning}" in console.out
+    assert all(token not in text for text in (report_text, log, console.out, console.err))
+    if fails:
+        assert report["status"] == report["stages"]["infer"] == "failed"
+        assert report["error"] == "controlled inference failure"
+        assert not (output / "package.zip").exists()
+        return
+
     report = validate_package(output, job=job)
     assert set(report["stages"].values()) == {"success"}
     assert report["tempo"] == {"resolved_bpm": 150.0, "method": "provided", "effective_bpm": 150.0}
     assert report["midi"]["written_note_count"] == 1
-    assert "Transcription complete" in (output / "pipeline.log").read_text()
+    assert "Transcription complete" in log
     assert b"\r" not in (output / "pipeline.log").read_bytes()
 
 
