@@ -1,0 +1,281 @@
+"""Verify model caches and CUDA support for the batch transcription worker."""
+
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from src.audio_io import SAMPLE_RATE
+from src.benchmark.checkpoint_acquisition import (
+    CheckpointAcquisitionError,
+    prepare_muscriptor_checkpoint,
+)
+from src.benchmark.muscriptor_model import (
+    DEFAULT_MODEL_LOCK_PATH,
+    MuscriptorModelLock,
+    load_muscriptor_model_lock,
+)
+from src.benchmark.separators import (
+    SPLEETER_SEPARATOR_ID,
+    SeparatorExecutionError,
+    SeparatorModelFile,
+    inventory_separator_model_root,
+)
+from src.processes import (
+    build_spleeter_environment,
+    isolated_python_environment,
+    run_logged_process,
+)
+
+_ROOT = Path(__file__).resolve().parents[2]
+_SPLEETER_MANIFEST = _ROOT / "runtime/separators/spleeter/checkpoint.json"
+_SPLEETER_SCRIPT = Path(__file__).with_name("spleeter_worker.py")
+_CUDA_TIMEOUT = 120.0
+_TORCH_CUDA_PROBE = """
+import torch
+
+if not torch.cuda.is_available():
+    raise SystemExit('MuScriptor PyTorch cannot see an NVIDIA GPU.')
+x = torch.ones((2, 2), device='cuda', dtype=torch.float32)
+if (x @ x)[0, 0].item() != 2.0:
+    raise SystemExit('MuScriptor PyTorch CUDA computation failed.')
+print(f'MuScriptor PyTorch {torch.__version__} CUDA {torch.version.cuda} verified on '
+      f'{torch.cuda.get_device_name()}')
+"""
+
+
+class RuntimePreflightError(RuntimeError):
+    """A runtime prerequisite or isolated separator command failed."""
+
+
+@dataclass(frozen=True)
+class PreparedRuntime:
+    """Verified models and the isolated Spleeter subprocess launch settings."""
+
+    checkpoint_path: Path
+    muscriptor_lock: MuscriptorModelLock
+    muscriptor_model: dict[str, object]
+    spleeter_model: dict[str, object]
+    spleeter_python: Path
+    spleeter_environment: dict[str, str] = field(repr=False)
+    log: Callable[[str], None] | None = field(repr=False)
+
+    def separate(self, decoded_mix: Path, stem_dir: Path, duration_seconds: float) -> Path:
+        """Run four-stem inference across the entire decoded 44.1 kHz mix."""
+        # Spleeter's FFmpeg adapter serializes duration to microseconds. Give it
+        # one extra sample of time so rounding cannot cut off the final frame.
+        duration_limit = duration_seconds + 1.0 / SAMPLE_RATE
+        _run_checked(
+            [
+                str(self.spleeter_python),
+                "-I",
+                "-u",
+                str(_SPLEETER_SCRIPT),
+                "separate",
+                str(self.spleeter_model["model_id"]),
+                str(decoded_mix),
+                str(stem_dir),
+                str(duration_limit),
+            ],
+            env=self.spleeter_environment,
+            log=self.log,
+            action="Spleeter four-stem separation",
+        )
+        return stem_dir / "drums.wav"
+
+
+def prepare_runtime(
+    *, model_cache: Path, spleeter_python: Path, log: Callable[[str], None] | None = None
+) -> PreparedRuntime:
+    """Fail early on missing credentials, verify caches, then probe both CUDA runtimes."""
+    model_cache = model_cache.absolute()
+    # Preserve the path through the venv instead of resolving its Python symlink.
+    spleeter_python = spleeter_python.absolute()
+    lock = load_muscriptor_model_lock(_ROOT / DEFAULT_MODEL_LOCK_PATH)
+    manifest_bytes = _SPLEETER_MANIFEST.read_bytes()
+    manifest = json.loads(manifest_bytes)
+    expected_spleeter = tuple(SeparatorModelFile(**item) for item in manifest["model_files"])
+    spleeter_root = model_cache / "spleeter"
+    checkpoint_path = model_cache / "muscriptor"
+
+    model_cache.mkdir(parents=True, exist_ok=True)
+    # Spleeter's provider leaves a partial directory on a failed download.
+    # Serialize preflight across workers sharing one cache and publish only
+    # after inventory verification. The OS drops the lock on cancellation.
+    with (model_cache / ".preflight.lock").open("a", encoding="utf-8") as cache_lock:
+        fcntl.flock(cache_lock, fcntl.LOCK_EX)
+        missing_spleeter = not _spleeter_cache_exists(spleeter_root)
+        if not missing_spleeter:
+            _verify_spleeter_cache(spleeter_root, expected_spleeter)
+        missing_muscriptor = not all(
+            (checkpoint_path / filename).exists()
+            for filename in (lock.checkpoint_filename, lock.checkpoint_config_filename)
+        )
+        if (missing_muscriptor or missing_spleeter) and not os.environ.get("HF_TOKEN", "").strip():
+            missing = [
+                name
+                for name, absent in (
+                    ("MuScriptor", missing_muscriptor),
+                    ("Spleeter", missing_spleeter),
+                )
+                if absent
+            ]
+            raise RuntimePreflightError(
+                f"Missing {' and '.join(missing)} checkpoint cache components. Set HF_TOKEN "
+                f"with access to https://huggingface.co/{lock.checkpoint_repo_id}, "
+                "or supply verified caches for both models."
+            )
+
+        if not missing_muscriptor:
+            _prepare_muscriptor(lock, checkpoint_path, download=False)
+
+        environment = _make_spleeter_environment(spleeter_python, spleeter_root, manifest)
+        _verify_cuda(spleeter_python, environment, log=log)
+        if missing_muscriptor:
+            _prepare_muscriptor(lock, checkpoint_path, download=True)
+        if missing_spleeter:
+            with tempfile.TemporaryDirectory(prefix=".spleeter-", dir=model_cache) as staging:
+                staged_root = Path(staging)
+                _get_spleeter_checkpoint(
+                    spleeter_python, {**environment, "MODEL_PATH": str(staged_root)}, log=log
+                )
+                _verify_spleeter_cache(staged_root, expected_spleeter, repair_path=spleeter_root)
+                os.replace(staged_root, spleeter_root)
+        else:
+            _get_spleeter_checkpoint(spleeter_python, environment, log=log)
+
+    return PreparedRuntime(
+        checkpoint_path=checkpoint_path,
+        muscriptor_lock=lock,
+        muscriptor_model={
+            "model_id": lock.model_id,
+            "variant": lock.checkpoint_variant,
+            "package_version": lock.package_version,
+            "upstream_source_commit": lock.upstream_source_commit,
+            "checkpoint_repo_id": lock.checkpoint_repo_id,
+            "checkpoint_revision": lock.checkpoint_revision,
+            "checkpoint_sha256": lock.checkpoint_sha256,
+            "checkpoint_config_sha256": lock.checkpoint_config_sha256,
+            "device": lock.device,
+            "dtype": lock.dtype,
+        },
+        spleeter_model={
+            **manifest,
+            "checkpoint_manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
+            "device": "cuda",
+        },
+        spleeter_python=spleeter_python,
+        spleeter_environment=environment,
+        log=log,
+    )
+
+
+def _spleeter_cache_exists(root: Path) -> bool:
+    # A precreated empty cache root still allows acquisition. An existing
+    # 4stems directory, even if empty, is an inventory mismatch.
+    return root.is_symlink() or (root.exists() and (not root.is_dir() or any(root.iterdir())))
+
+
+def _verify_spleeter_cache(
+    root: Path, expected: tuple[SeparatorModelFile, ...], *, repair_path: Path | None = None
+) -> None:
+    try:
+        if inventory_separator_model_root(SPLEETER_SEPARATOR_ID, root) == expected:
+            return
+    except SeparatorExecutionError:
+        pass
+    raise RuntimePreflightError(
+        f"Spleeter checkpoint inventory is incomplete or mismatched. Move the {repair_path or root} "
+        "cache directory aside before retrying with HF_TOKEN to acquire both verified models."
+    )
+
+
+def _prepare_muscriptor(
+    lock: MuscriptorModelLock, checkpoint_path: Path, *, download: bool
+) -> None:
+    try:
+        prepare_muscriptor_checkpoint(lock, checkpoint_path, download=download)
+    except CheckpointAcquisitionError as error:
+        raise RuntimePreflightError(
+            f"{error}. Verify the checkpoint cache at {checkpoint_path} and your Hugging Face access."
+        ) from None
+
+
+def _make_spleeter_environment(
+    python: Path, model_root: Path, manifest: dict[str, object]
+) -> dict[str, str]:
+    environment = build_spleeter_environment(python, model_root)
+    environment.update(
+        GITHUB_HOST="https://github.com",
+        GITHUB_REPOSITORY="deezer/spleeter",
+        GITHUB_RELEASE=str(manifest["model_release"]),
+        SPLEETER_PACKAGE_VERSION=str(manifest["package_version"]),
+    )
+    return environment
+
+
+def _verify_cuda(
+    spleeter_python: Path,
+    spleeter_environment: dict[str, str],
+    *,
+    log: Callable[[str], None] | None,
+) -> None:
+    recommendation = "Check the NVIDIA driver, Container Toolkit and GPU passthrough."
+    try:
+        torch_environment = isolated_python_environment()
+        torch_environment.pop("HF_TOKEN", None)
+        _run_checked(
+            [sys.executable, "-I", "-u", "-c", _TORCH_CUDA_PROBE],
+            env=torch_environment,
+            log=log,
+            action="MuScriptor PyTorch CUDA preflight",
+            timeout=_CUDA_TIMEOUT,
+        )
+        _run_checked(
+            [str(spleeter_python), "-I", "-u", str(_SPLEETER_SCRIPT), "gpu"],
+            env=spleeter_environment,
+            log=log,
+            action="Spleeter TensorFlow CUDA preflight",
+            timeout=_CUDA_TIMEOUT,
+        )
+    except RuntimePreflightError as error:
+        raise RuntimePreflightError(f"{error} {recommendation}") from None
+
+
+def _get_spleeter_checkpoint(
+    spleeter_python: Path, environment: dict[str, str], *, log: Callable[[str], None] | None
+) -> None:
+    _run_checked(
+        [str(spleeter_python), "-I", "-u", str(_SPLEETER_SCRIPT), "checkpoint"],
+        env=environment,
+        log=log,
+        action="Spleeter checkpoint preparation",
+    )
+
+
+def _run_checked(
+    argv: list[str],
+    *,
+    env: dict[str, str],
+    log: Callable[[str], None] | None,
+    action: str,
+    timeout: float | None = None,
+) -> None:
+    try:
+        run_logged_process(argv, env=env, log=log, timeout=timeout)
+    except subprocess.CalledProcessError as error:
+        raise RuntimePreflightError(
+            f"{action} failed with exit status {error.returncode}."
+        ) from None
+    except subprocess.TimeoutExpired:
+        raise RuntimePreflightError(f"{action} timed out.") from None
+    except OSError:
+        raise RuntimePreflightError(f"{action} could not start.") from None

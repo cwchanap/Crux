@@ -5,8 +5,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## Commands
 
 ```bash
-# Install dependencies (append --extra dev for dev tooling)
-uv pip install -e .
+# Install the locked project and its development dependencies
+uv sync --locked
 
 # Run development server
 uv run uvicorn src.app.main:app --reload --host 0.0.0.0 --port 8000
@@ -22,14 +22,14 @@ uv run pytest tests/test_app_endpoints.py::test_name
 
 # Linting and formatting checks
 uv run ruff check .
-uv run ruff format --check src tests
-uv run pylint --errors-only src
+uv run ruff format --check src tests client
+uv run pylint --errors-only src client/src
 
 # Format code before committing
-uv run ruff format src tests
+uv run ruff format src tests client
 ```
 
-Ruff format is the only formatter; the `src tests` scope in format commands mirrors today's historical CI formatter scope, not a permanent design constraint. Full-warning Pylint (`uv run pylint src/app src/cli`) remains advisory.
+Ruff format is the only formatter. Full-warning Pylint (`uv run pylint src/app src/cli`) remains advisory.
 
 ## Architecture
 
@@ -41,6 +41,8 @@ This is a FastAPI service for drum audio transcription to MIDI using TensorFlow 
 - `src/app/tf2_magenta_model.py` — TF2-compatible reimplementation of Magenta's onsets+frames architecture (ConvStack, BiLSTM, etc).
 - `src/app/storage.py` — `StorageAdapter` with pluggable backends: `"local"` (filesystem) and `"cloudflare_kv"` (Cloudflare KV REST API). Controlled by the `STORAGE_TYPE` env var.
 - `src/worker.py` — Cloudflare Workers entry point (uses `js` module). It proxies static files and returns 501 for heavy API endpoints, which are meant to run on a separate GPU service.
+- `client/` — Standalone `crux` command, Docker adapter, job contract and DTX package validation.
+- `src/transcribe/` — Batch worker for audio-to-DTX jobs. Run it in the transcription image.
 - `src/cli/convert.py` — CLI tool for converting TF checkpoints; exposed as `convert-checkpoint` script.
 - `export_to_tfjs.py` — Standalone script for exporting models to TensorFlow.js format.
 
@@ -72,6 +74,6 @@ This is a FastAPI service for drum audio transcription to MIDI using TensorFlow 
 ## Testing
 
 - `pytest.ini` configures `asyncio_mode = auto`; all async tests work without manual `@pytest.mark.asyncio`.
-- Coverage runs automatically (`--cov=src`).
+- Coverage runs automatically for `src` and `crux_client`.
 - Mock heavy model calls or set `PRELOAD_MODEL=0` (already the default) to keep tests fast.
 - Test files follow `test_<feature>.py` naming and live in `tests/`.

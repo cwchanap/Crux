@@ -1,0 +1,38 @@
+# syntax=docker/dockerfile:1.7@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e
+FROM docker.io/astral/uv:0.13.9@sha256:d3b601f0c7b118bc1753febf7c41cc80981df678445e0254284eecf84db79a7d AS uv
+FROM docker.io/library/node:22.22.3-bookworm-slim@sha256:e21fc383b50d5347dc7a9f1cae45b8f4e2f0d39f7ade28e4eef7d2934522b752 AS node
+FROM docker.io/library/python:3.12.12-slim-bookworm@sha256:593bd06efe90efa80dc4eee3948be7c0fde4134606dd40d8dd8dbcade98e669c AS system
+
+ARG TARGETPLATFORM
+RUN test "$TARGETPLATFORM" = linux/amd64
+
+RUN rm -f /etc/apt/sources.list.d/debian.sources \
+    && printf '%s\n' \
+       'deb [check-valid-until=no] https://snapshot.debian.org/archive/debian/20261205T000000Z bookworm main' \
+       'deb [check-valid-until=no] https://snapshot.debian.org/archive/debian-security/20261205T000000Z bookworm-security main' \
+       > /etc/apt/sources.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends ffmpeg libsndfile1 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=uv /uv /uvx /usr/local/bin/
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
+
+FROM system
+WORKDIR /opt/crux/app
+COPY . .
+
+ARG CRUX_SOURCE_REVISION
+RUN test -n "$CRUX_SOURCE_REVISION" && chmod -R a+rX src runtime \
+    && UV_NO_CACHE=1 sh runtime/transcribe/bootstrap.sh
+LABEL org.opencontainers.image.revision="$CRUX_SOURCE_REVISION"
+ENV CRUX_SOURCE_REVISION="$CRUX_SOURCE_REVISION" \
+    CRUX_SPLEETER_PYTHON=/opt/crux/spleeter/bin/python \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    HOME=/tmp/crux-home \
+    NUMBA_CACHE_DIR=/tmp/crux-home/numba \
+    PATH=/opt/crux/worker/bin:$PATH
+
+USER 65532:65532
+ENTRYPOINT ["/opt/crux/worker/bin/python", "-m", "src.transcribe"]

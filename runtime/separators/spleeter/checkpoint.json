@@ -1,0 +1,26 @@
+{
+  "schema": "crux.spleeter-checkpoint/v1",
+  "separator_id": "spleeter4-drums-v1",
+  "model_id": "spleeter:4stems",
+  "package_name": "spleeter",
+  "package_version": "2.4.2",
+  "repository_url": "https://github.com/deezer/spleeter",
+  "repository_revision": "64daa5a9172aa33ba155f051184528c4e969ad8e",
+  "model_release": "v1.4.0",
+  "code_license": "MIT",
+  "model_license": "MIT",
+  "provenance": {
+    "crux_revision": "a9e07fff1beea824e3fdb4cd61ae72e50e5c5a7b",
+    "evidence_archive": "artifacts/benchmark/hpa-319/september/colab-final/final-evidence.zip",
+    "evidence_archive_sha256": "d991aa41ecc2e0c4437e65850da977880371861d6c9ab03728263e880c1c062d",
+    "evidence_member": "lineage/spleeter/model.json",
+    "evidence_member_sha256": "686e34c799ec99c1c497c197ea478b285d0b4cf51c88a5ffd65c709aafb1eff6"
+  },
+  "model_files": [
+    {"name": "4stems/.probe", "sha256": "565339bc4d33d72817b583024112eb7f5cdf3e5eef0252d6ec1b9c9a94e12bb3"},
+    {"name": "4stems/checkpoint", "sha256": "011c96b970c1f56137037924fe1a0f0851369b0ee6692e120aea798615326f48"},
+    {"name": "4stems/model.data-00000-of-00001", "sha256": "3823e0ef50835cca3907c386dc9667a6a9af77b40a20c3ab845a8d6c9592255d"},
+    {"name": "4stems/model.index", "sha256": "99ea41b3ef9bfbc6a34520409427af5ba7a883173e57ea25d6c487584b891b18"},
+    {"name": "4stems/model.meta", "sha256": "f2c2843e3c8c84c737d0ba642fef798d24056f8dbb0b2e2d58a19de55b20034e"}
+  ]
+}

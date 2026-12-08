@@ -21,7 +21,7 @@ A FastAPI-based service for transcribing drum audio to MIDI using TensorFlow 2.x
 curl -LsSf https://astral.sh/uv/install.sh | sh
 
 # Install dependencies
-uv pip install -e .
+uv sync --locked
 ```
 
 2. Run the development server:
@@ -30,6 +30,53 @@ uv run uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 ```
 
 3. Open http://localhost:8000 in your browser
+
+## Generate a DTX package from audio
+
+The `crux` client runs on Linux and Windows. Transcription runs in a `linux/amd64` Docker
+container with Spleeter four-stem separation and MuScriptor medium (CUDA, float32).
+Use an NVIDIA driver that supports CUDA 12.1 and the NVIDIA Container Toolkit on Linux.
+On Windows, use Docker Desktop with its WSL 2 backend and NVIDIA GPU support. On Linux,
+the Docker daemon must support bind mounts with the host user's UID and GID.
+
+Build and tag an image from the Crux checkout using BuildKit.
+
+```sh
+revision=$(git rev-parse HEAD)
+docker buildx build --load --platform linux/amd64 -f Dockerfile.transcribe \
+  --build-arg CRUX_SOURCE_REVISION="$revision" \
+  -t "crux-transcribe:$revision" -t crux-transcribe:local .
+uv tool install ./client
+```
+
+Request access to [MuScriptor medium](https://huggingface.co/MuScriptor/muscriptor-medium)
+and set `HF_TOKEN` in the client process environment before the first run. The token
+needs read access to the gated repository. Docker forwards the environment variable by
+name. Both verified model caches can be reused with `HF_TOKEN` unset.
+
+```sh
+crux transcribe "song.m4a" --runtime docker --output "./out/song"
+```
+
+MP3 and M4A are supported. Supply `--bpm` to set a fixed tempo or allow the worker to
+estimate it from the mix. A failed estimate uses 120 BPM and records a warning. Use
+`--image` to select a specific local tag. A development checkout exposes the same
+command through `uv run crux transcribe`.
+
+Pass a new or empty output directory. The five playable files appear beside `package.zip`,
+which contains them at its root. `run.json` records the inputs, model and converter
+identities, tempo, warnings and stage outcomes. `pipeline.log` records worker output.
+
+The persistent cache is under `${XDG_CACHE_HOME:-$HOME/.cache}/crux` on Linux or
+`%LOCALAPPDATA%\crux` on Windows. For a Spleeter inventory mismatch, move the
+`models/spleeter` directory out of that cache before rerunning with the token set.
+The worker verifies the downloaded files and uses temporary storage for Hugging Face staging.
+
+The Docker build and a compatible Colab worker can both run
+`sh runtime/transcribe/bootstrap.sh` to install the two Python environments from the
+committed locks. For a different writable prefix, set `CRUX_RUNTIME_ROOT` and point
+`CRUX_SPLEETER_PYTHON` at that prefix's `spleeter/bin/python`. The worker also needs
+FFmpeg, FFprobe, libsndfile and Node.js 22.
 
 ## API Endpoints
 
@@ -151,12 +198,12 @@ uv run pytest
 ### Code Formatting
 ```bash
 uv run ruff check .
-uv run ruff format --check src tests
-uv run pylint --errors-only src
-uv run ruff format src tests
+uv run ruff format --check src tests client
+uv run pylint --errors-only src client/src
+uv run ruff format src tests client
 ```
 
-Ruff format is the only formatter; the `src tests` scope in format commands mirrors today's historical CI formatter scope, not a permanent design constraint. Full-warning Pylint (`uv run pylint src/app src/cli`) remains advisory.
+Ruff format is the only formatter. Full-warning Pylint (`uv run pylint src/app src/cli`) remains advisory.
 
 ## Technical Stack
 

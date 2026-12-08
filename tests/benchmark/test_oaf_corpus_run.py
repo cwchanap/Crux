@@ -13,6 +13,7 @@ import pytest
 import soundfile as sf
 
 from runtime.oaf_tf1.model import load_model_config
+from src import audio_io
 from src.benchmark.backend_identity import (
     BackendDescriptor,
     StrictJsonError,
@@ -651,10 +652,8 @@ def test_materialize_oaf_full_mix_uses_pinned_resampling_and_canonical_wav(
     )
     input_root = tmp_path / "inputs"
     output_path = input_root / "42" / "full-mix.wav"
-    import src.benchmark.input_view as input_view_module
-
-    original_load = input_view_module.librosa.load
-    original_write = input_view_module.soundfile.write
+    original_load = audio_io.librosa.load
+    original_write = audio_io.soundfile.write
     load_calls: list[tuple[Path, dict[str, object]]] = []
     write_calls: list[tuple[BytesIO, int, dict[str, object]]] = []
 
@@ -666,8 +665,8 @@ def test_materialize_oaf_full_mix_uses_pinned_resampling_and_canonical_wav(
         write_calls.append((buffer, samplerate, kwargs))
         original_write(buffer, data, samplerate, **kwargs)
 
-    monkeypatch.setattr(input_view_module.librosa, "load", wrapped_load)
-    monkeypatch.setattr(input_view_module.soundfile, "write", wrapped_write)
+    monkeypatch.setattr(audio_io.librosa, "load", wrapped_load)
+    monkeypatch.setattr(audio_io.soundfile, "write", wrapped_write)
 
     audio = materialize_full_mix_audio(
         source,
@@ -719,9 +718,7 @@ def test_materialize_uses_verified_source_bytes_after_cache_path_replacement(
     source_path.write_bytes(_source_wav_bytes(frames=44100))
     assert getattr(resolved, "content", None) == original_content
 
-    import src.benchmark.input_view as input_view_module
-
-    original_load = input_view_module.librosa.load
+    original_load = audio_io.librosa.load
     load_inputs: list[object] = []
 
     def wrapped_load(source: object, **kwargs: object):
@@ -734,7 +731,7 @@ def test_materialize_uses_verified_source_bytes_after_cache_path_replacement(
             assert source.read_bytes() == original_content  # type: ignore[union-attr]
         return original_load(source, **kwargs)
 
-    monkeypatch.setattr(input_view_module.librosa, "load", wrapped_load)
+    monkeypatch.setattr(audio_io.librosa, "load", wrapped_load)
     output_path = tmp_path / "inputs" / "42" / "full-mix.wav"
     audio = materialize_full_mix_audio(
         resolved,
