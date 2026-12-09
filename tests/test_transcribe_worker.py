@@ -1,6 +1,7 @@
 import json
 import os
 import shutil
+import subprocess
 import sys
 import warnings
 import wave
@@ -32,7 +33,6 @@ def _configure_job(tmp_path, monkeypatch, device="cuda"):
         ("cpu", None),
         ("cpu", "infer"),
         ("cpu", "validate"),
-        ("cpu", "stdout"),
         ("cpu", "cancelled"),
     ],
 )
@@ -107,14 +107,6 @@ def test_worker_preserves_inference_warnings_and_validates_success(
     monkeypatch.setattr(worker, "decode_mix", decode)
     monkeypatch.setattr(worker, "MuscriptorBackend", FakeBackend)
     monkeypatch.setattr(worker, "validate_package", check_package)
-    if failure == "stdout":
-
-        def print_with_closed_stdout(message, **kwargs):
-            if message == "Transcription complete" and "file" not in kwargs:
-                raise BrokenPipeError("closed stdout")
-            print(message, **kwargs)
-
-        monkeypatch.setattr(worker, "print", print_with_closed_stdout, raising=False)
 
     previous_showwarning = warnings.showwarning
     status = {"infer": 1, "validate": 1, "cancelled": 130}.get(failure, 0)
@@ -150,6 +142,75 @@ def test_worker_preserves_inference_warnings_and_validates_success(
     assert report["midi"]["written_note_count"] == 1
     assert "Transcription complete" in log
     assert b"\r" not in (output / "pipeline.log").read_bytes()
+
+
+@pytest.mark.parametrize(
+    ("status", "exit_code", "message"),
+    [
+        ("success", 0, "Transcription complete"),
+        ("cancelled", 130, "Transcription interrupted"),
+        ("failed", 1, "controlled inference failure"),
+    ],
+)
+def test_worker_exit_code_survives_closed_stdout(tmp_path, monkeypatch, status, exit_code, message):
+    job, source, output, cache, _ = _configure_job(tmp_path, monkeypatch, "cpu")
+    job_path = tmp_path / "job.json"
+    job.write(job_path)
+    monkeypatch.delenv("PYTHONUNBUFFERED", raising=False)
+    program = """
+import os
+import sys
+from src.transcribe import __main__ as worker
+
+assert not sys.stdout.write_through
+status = sys.argv.pop(1)
+write_report = worker._write_report
+
+def close_stdout_after_report(output, report):
+    write_report(output, report)
+    if report['status'] == status:
+        reader, writer = os.pipe()
+        os.close(reader)
+        os.dup2(writer, sys.stdout.fileno())
+        os.close(writer)
+
+def run_pipeline(*args):
+    if status == 'cancelled':
+        raise KeyboardInterrupt
+    if status == 'failed':
+        raise RuntimeError('controlled inference failure')
+
+worker._write_report = close_stdout_after_report
+worker._run_pipeline = run_pipeline
+worker.validate_package = lambda *args, **kwargs: None
+sys.exit(worker.main())
+"""
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            program,
+            status,
+            "--job",
+            str(job_path),
+            "--input",
+            str(source),
+            "--output",
+            str(output),
+            "--model-cache",
+            str(cache),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+
+    assert result.returncode == exit_code, result.stderr
+    assert "BrokenPipeError" not in result.stderr
+    report = json.loads((output / "run.json").read_text(encoding="utf-8"))
+    assert report["status"] == status
+    assert message in (output / "pipeline.log").read_text(encoding="utf-8")
 
 
 def test_worker_records_redacted_preflight_failure_before_decoding(tmp_path, monkeypatch):

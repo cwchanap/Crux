@@ -200,11 +200,20 @@ def run_job(
         return message.replace(token, "[redacted]") if token else message
 
     with (output / "pipeline.log").open("x", encoding="utf-8", newline="\n") as stream:
+        console_open = True
 
         def log(message: str) -> None:
+            nonlocal console_open
             message = redact(message.replace("\r\n", "\n").replace("\r", "\n").rstrip())
             print(message, file=stream, flush=True)
-            print(message, flush=True)
+            if console_open:
+                try:
+                    print(message, flush=True)
+                except OSError:
+                    console_open = False
+                    # Python retries a failed stdout flush at shutdown.
+                    with suppress(OSError), open(os.devnull, "wb") as discard:
+                        os.dup2(discard.fileno(), sys.stdout.fileno())
 
         report: dict[str, Any] = {
             "schema": RUN_SCHEMA,
@@ -246,12 +255,14 @@ def run_job(
         except KeyboardInterrupt:
             report.update(status="cancelled", error="Transcription interrupted")
             _write_report(output, report)
-            log(report["error"])
+            with suppress(OSError):
+                log(report["error"])
             return 130
         except Exception as error:
             report.update(status="failed", error=redact(str(error) or type(error).__name__))
             _write_report(output, report)
-            log(report["error"])
+            with suppress(OSError):
+                log(report["error"])
             return 1
 
         with suppress(OSError):

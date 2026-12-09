@@ -139,6 +139,7 @@ def test_package_preserves_native_midi_and_converter_diagnostics(tmp_path: Path)
 @pytest.mark.parametrize(
     ("frames", "bpm", "onset", "expected_final"),
     [
+        (44_100, 3.5762787, None, 0),
         (3_276_000, 42, None, 12),
         (3_276_001, 42, None, 13),
         (3_263_400, 120, None, 36),

@@ -155,3 +155,14 @@ def test_bpm_override_estimate_and_quiet_mix_fallback(
         librosa.beat, "beat_track", lambda **kwargs: (np.array([146.5]), np.array([0]))
     )
     assert resolve_bpm(mix, None) == (146.5, None)
+
+
+@pytest.mark.parametrize("estimate", [1.0, 60_000_001.0])
+def test_unencodable_estimated_bpm_falls_back(monkeypatch, estimate):
+    monkeypatch.setattr(librosa, "load", lambda *args, **kwargs: (np.zeros(1), SAMPLE_RATE))
+    monkeypatch.setattr(librosa.beat, "beat_track", lambda **kwargs: (np.array([estimate]), []))
+
+    bpm, warning = resolve_bpm(Path("mix.wav"), None)
+
+    assert bpm == 120
+    assert warning and "Using 120 BPM" in warning

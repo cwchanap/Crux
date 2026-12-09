@@ -40,7 +40,7 @@ def normalize_title(title: str) -> str:
 def validate_bpm(bpm: float) -> float:
     if isinstance(bpm, bool) or not isinstance(bpm, (int, float)):
         raise ValueError("BPM must be a positive number representable as a MIDI tempo")
-    # MIDI encodes the integer microseconds per beat in three bytes.
+    # PrettyMIDI truncates microseconds per beat to a three-byte MIDI tempo.
     if not 60_000_000 / 0x1000000 < bpm <= 60_000_000:
         raise ValueError("BPM must be a positive number representable as a MIDI tempo")
     return float(bpm)
