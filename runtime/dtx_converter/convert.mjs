@@ -1247,6 +1247,9 @@ function convert(request) {
     throw new Error("Expected a positive decoded frame count at 44,100 Hz");
   }
   const parsed = parseMidi(readFileSync(request.midi_path));
+  if (parsed.tempoEvents.some((event) => event.tick !== 0) || parsed.meterEvents.some((event) => event.tick !== 0 || event.numerator !== 4 || event.denominator !== 4 || event.notated32ndsPerQuarter !== 8)) {
+    throw new Error("Expected constant-tempo MIDI in 4/4");
+  }
   const result = midiToDtx(parsed, { bpm: request.bpm });
   const dtx = new DTXFile();
   dtx.title = request.title;

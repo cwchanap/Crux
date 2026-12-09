@@ -82,7 +82,7 @@ dev-dependencies = [
 ]
 
 [tool.uv.sources]
-crux-client = { path = "client" }
+crux-client = { path = "client", editable = true }
 
 [tool.pylint.main]
 py-version = "3.12"

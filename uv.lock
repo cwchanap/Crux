@@ -417,7 +417,7 @@ wheels = [
 [[package]]
 name = "crux-client"
 version = "0.1.0"
-source = { directory = "client" }
+source = { editable = "client" }
 
 [[package]]
 name = "cryptography"
@@ -576,7 +576,7 @@ requires-dist = [
     { name = "boto3", marker = "extra == 'r2'", specifier = ">=1.42,<2" },
     { name = "celery", specifier = ">=5.3.4" },
     { name = "click", specifier = ">=8.2" },
-    { name = "crux-client", directory = "client" },
+    { name = "crux-client", editable = "client" },
     { name = "fastapi", specifier = ">=0.100.0" },
     { name = "httpx", specifier = ">=0.25.2" },
     { name = "librosa", specifier = ">=0.10.0" },
@@ -613,7 +613,7 @@ dev = [
     { name = "ruff", specifier = ">=0.1.6" },
 ]
 transcribe = [
-    { name = "crux-client", directory = "client" },
+    { name = "crux-client", editable = "client" },
     { name = "huggingface-hub" },
     { name = "librosa", specifier = ">=0.10.0" },
     { name = "muscriptor", specifier = "==0.3.0" },

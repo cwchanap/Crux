@@ -31,13 +31,13 @@ def run_docker(job: JobSpec, source: Path, output: Path) -> None:
     staging = _reserve_output(output)
     try:
         try:
-            _require_local_docker()
+            docker = (*_DOCKER, "--host", _require_local_docker())
             cache = _cache_directory()
             cache.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(prefix="crux-job-") as temporary:
                 spec = Path(temporary) / "spec.json"
                 job.write(spec)
-                _run_container(job, source, staging, cache, spec)
+                _run_container(job, source, staging, cache, spec, docker=docker)
             validate_package(staging, job=job)
             _publish(staging, output, RUN_ARTIFACTS)
         except (OSError, RuntimeError, ValueError, KeyboardInterrupt) as error:
@@ -75,20 +75,44 @@ def _publish(staging: Path, output: Path, names: tuple[str, ...]) -> None:
                 del candidates[name]
                 raise
     except (OSError, KeyboardInterrupt):
-        for name, identity in reversed(candidates.items()):
-            destination = output / name
+        if candidates:
             try:
-                if not os.path.samestat(identity, destination.lstat()):
-                    continue
-                if os.name == "nt":
-                    destination.rename(staging / name)
-                else:
-                    destination.unlink()
-            except FileNotFoundError:
-                pass
+                _rollback_publication(staging, output, candidates)
             except OSError as error:
-                print(f"crux: could not roll back {destination}: {error}", file=sys.stderr)
+                print(f"crux: could not complete publication rollback: {error}", file=sys.stderr)
         raise
+
+
+def _rollback_publication(
+    staging: Path, output: Path, candidates: dict[str, os.stat_result]
+) -> None:
+    recovered = Path(tempfile.mkdtemp(prefix="crux-rollback-", dir=output))
+    for name, identity in reversed(candidates.items()):
+        destination = output / name
+        captured = recovered / name
+        try:
+            if not os.path.samestat(identity, destination.lstat()):
+                continue
+            # Check the entry actually moved before disposing of it. A later
+            # writer can replace the public path even after the first check.
+            destination.rename(captured)
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            print(f"crux: could not roll back {destination}: {error}", file=sys.stderr)
+            continue
+        try:
+            if not os.path.samestat(identity, captured.lstat()):
+                _publish_file(captured, destination)
+                captured.unlink(missing_ok=True)
+            elif os.name == "nt":
+                captured.rename(staging / name)
+            else:
+                captured.unlink()
+        except OSError as error:
+            print(f"crux: preserved {destination.name} at {captured}: {error}", file=sys.stderr)
+    if not any(recovered.iterdir()):
+        recovered.rmdir()
 
 
 def _publish_file(source: Path, destination: Path) -> None:
@@ -98,7 +122,7 @@ def _publish_file(source: Path, destination: Path) -> None:
     else:
         # POSIX rename replaces existing files. Exclusive linking publishes the
         # complete file and keeps the staged original available for rollback.
-        os.link(source, destination)
+        os.link(source, destination, follow_symlinks=False)
 
 
 def _publish_failure_evidence(staging: Path, output: Path, error: BaseException) -> None:
@@ -155,7 +179,7 @@ def _cache_directory() -> Path:
     return (Path(base) / "crux").resolve()
 
 
-def _require_local_docker() -> None:
+def _require_local_docker() -> str:
     endpoint = None if os.environ.get("DOCKER_CONTEXT") else os.environ.get("DOCKER_HOST")
     if not endpoint:
         endpoint = _capture_docker(
@@ -165,11 +189,12 @@ def _require_local_docker() -> None:
         raise ValueError(
             "transcription requires a local Docker daemon over a Unix socket or named pipe"
         )
+    return endpoint
 
 
-def _capture_docker(*args: str) -> str:
+def _capture_docker(*args: str, docker: tuple[str, ...] = _DOCKER) -> str:
     result = subprocess.run(
-        [*_DOCKER, *args], check=False, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True
+        [*docker, *args], check=False, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True
     )
     if result.returncode:
         raise DockerProcessError(args[0], result.returncode)
@@ -233,34 +258,38 @@ def _create_args(
     ]
 
 
-def _run_container(job: JobSpec, source: Path, staging: Path, cache: Path, spec: Path) -> None:
+def _run_container(
+    job: JobSpec, source: Path, staging: Path, cache: Path, spec: Path, *, docker: tuple[str, ...]
+) -> None:
     owner = uuid.uuid4().hex
     container_id = None
     removed = False
     try:
-        container_id = _capture_docker(*_create_args(job, source, staging, cache, spec, owner))
+        container_id = _capture_docker(
+            *_create_args(job, source, staging, cache, spec, owner), docker=docker
+        )
         if not is_sha256(container_id):
             container_id = None
             raise ValueError("Docker did not return a valid container ID")
-        _attach(container_id)
+        _attach(container_id, docker=docker)
     except KeyboardInterrupt:
         if container_id is None:
-            container_id = _find_owned_container(owner)
+            container_id = _find_owned_container(owner, docker=docker)
         raise
     except (DockerProcessError, ValueError):
         if container_id is None:
-            container_id = _find_owned_container(owner)
+            container_id = _find_owned_container(owner, docker=docker)
         raise
     finally:
         if container_id is not None:
-            removed = _cleanup_docker("rm", "--force", container_id)
+            removed = _cleanup_docker("rm", "--force", container_id, docker=docker)
     if not removed:
         raise RuntimeError("Docker could not remove the transcription container")
 
 
-def _attach(container_id: str) -> None:
+def _attach(container_id: str, *, docker: tuple[str, ...]) -> None:
     with subprocess.Popen(
-        [*_DOCKER, "start", "--attach", container_id],
+        [*docker, "start", "--attach", container_id],
         stdin=subprocess.DEVNULL,
         start_new_session=os.name == "posix",
         creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
@@ -268,7 +297,7 @@ def _attach(container_id: str) -> None:
         try:
             returncode = process.wait()
         except KeyboardInterrupt:
-            _cleanup_docker("stop", "--time", str(_STOP_SECONDS), container_id)
+            _cleanup_docker("stop", "--time", str(_STOP_SECONDS), container_id, docker=docker)
             if process.poll() is None:
                 process.terminate()
             raise
@@ -276,10 +305,12 @@ def _attach(container_id: str) -> None:
         raise DockerProcessError("worker", returncode)
 
 
-def _find_owned_container(owner: str) -> str | None:
+def _find_owned_container(owner: str, *, docker: tuple[str, ...]) -> str | None:
     name = f"crux-transcribe-{owner}"
     template = '{{.Id}} {{index .Config.Labels "' + _OWNER_LABEL + '"}}'
-    result = _run_cleanup("inspect", "--type", "container", "--format", template, name)
+    result = _run_cleanup(
+        "inspect", "--type", "container", "--format", template, name, docker=docker
+    )
     if result is not None and result.returncode == 0:
         container_id, _, actual_owner = result.stdout.strip().partition(" ")
         if actual_owner == owner and is_sha256(container_id):
@@ -287,18 +318,18 @@ def _find_owned_container(owner: str) -> str | None:
     return None
 
 
-def _cleanup_docker(*args: str) -> bool:
-    result = _run_cleanup(*args)
+def _cleanup_docker(*args: str, docker: tuple[str, ...]) -> bool:
+    result = _run_cleanup(*args, docker=docker)
     if result is not None and result.returncode == 0:
         return True
     print(f"crux: Docker {args[0]} failed for container {args[-1]}", file=sys.stderr)
     return False
 
 
-def _run_cleanup(*args: str) -> subprocess.CompletedProcess[str] | None:
+def _run_cleanup(*args: str, docker: tuple[str, ...]) -> subprocess.CompletedProcess[str] | None:
     try:
         return subprocess.run(
-            [*_DOCKER, *args],
+            [*docker, *args],
             check=False,
             capture_output=True,
             text=True,

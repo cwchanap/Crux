@@ -9,6 +9,8 @@ import stat
 import struct
 import wave
 import zipfile
+import zlib
+from io import BufferedReader
 from pathlib import Path
 from typing import Any
 
@@ -30,7 +32,6 @@ from crux_client.contract import (
 )
 from crux_client.dtx_parser import HEADER_RE, parse_dtx_text
 from crux_client.set_def_parser import SetDefSlot, parse_set_def_text
-from crux_client.timing import build_dtx_timing_map
 
 # DTXWeb's playable drum channels run from 11 through 1C.
 _DRUM_LANES = frozenset(f"{channel:02X}" for channel in range(0x11, 0x1D))
@@ -47,7 +48,13 @@ def validate_package(
     if report is None:
         report = json.loads(_read_utf8_lf(output_dir / "run.json"))
     reported_job, frames, bpm, final_measure, hit_count = _validate_report(report, job)
-    _validate_midi(output_dir / "drums.mid")
+    encoded_bpm = validate_midi(output_dir / "drums.mid")
+    # Early v1 packages reported the requested chart BPM in this field.
+    if (
+        report["midi"].get("initial_tempo_bpm") not in (encoded_bpm, bpm)
+        or abs(60_000_000 / encoded_bpm - 60_000_000 / bpm) > 1.00000001
+    ):
+        raise ValueError("invalid report MIDI tempo")
     _validate_wav(output_dir / "bgm.wav", channels=2, frames=frames)
     _validate_wav(output_dir / "silence.wav", channels=1, frames=4410, silent=True)
     _validate_chart(output_dir, reported_job.title, frames, bpm, final_measure, hit_count)
@@ -115,8 +122,8 @@ def _validate_report(report: Any, job: JobSpec | None) -> tuple[JobSpec, int, fl
         raise ValueError("report BPM does not match the job and resolved tempo")
 
     midi = _object(record.get("midi"), "midi")
-    if midi.get("resolution") != MIDI_RESOLUTION or midi.get("initial_tempo_bpm") != resolved_bpm:
-        raise ValueError("invalid report MIDI resolution or tempo")
+    if midi.get("resolution") != MIDI_RESOLUTION:
+        raise ValueError("invalid report MIDI resolution")
 
     converter = _object(record.get("converter"), "converter")
     measure = converter.get("final_measure")
@@ -148,8 +155,9 @@ def _validate_report(report: Any, job: JobSpec | None) -> tuple[JobSpec, int, fl
     return reported_job, frames, effective_bpm, measure, hit_count
 
 
-def _validate_midi(path: Path) -> None:
-    """Verify the SMF header and track boundaries without decoding MIDI events."""
+def validate_midi(path: Path) -> float:
+    """Verify the SMF event stream and return the encoded initial tempo."""
+    initial_tempo = 500_000  # Standard MIDI default when no tempo event is present.
     with path.open("rb") as stream:
         size = stream.seek(0, 2)
         stream.seek(0)
@@ -176,11 +184,70 @@ def _validate_midi(path: Path) -> None:
             end = stream.tell() + length
             if kind != b"MTrk" or length < 4 or end > size:
                 raise ValueError("drums.mid has an invalid or truncated MIDI track")
-            stream.seek(end - 3)
-            if stream.read(3) != b"\xff\x2f\x00":
-                raise ValueError("drums.mid track is missing its end-of-track marker")
+            tempo = _read_midi_track(stream, end)
+            if tempo is not None:
+                initial_tempo = tempo
         if stream.tell() != size:
             raise ValueError("drums.mid has trailing data after the declared MIDI tracks")
+    return 60_000_000 / initial_tempo
+
+
+def _midi_byte(stream: BufferedReader, end: int) -> int:
+    if stream.tell() < end and (byte := stream.read(1)):
+        return byte[0]
+    raise ValueError("drums.mid has a truncated MIDI event")
+
+
+def _midi_vlq(stream: BufferedReader, end: int) -> int:
+    value = 0
+    for _ in range(4):
+        byte = _midi_byte(stream, end)
+        value = (value << 7) | (byte & 0x7F)
+        if byte < 0x80:
+            return value
+    raise ValueError("drums.mid has an invalid MIDI variable-length quantity")
+
+
+def _read_midi_track(stream: BufferedReader, end: int) -> int | None:
+    running_status = tick = 0
+    initial_tempo = None
+    while stream.tell() < end:
+        tick += _midi_vlq(stream, end)
+        status = _midi_byte(stream, end)
+        if status < 0x80:
+            if not running_status:
+                raise ValueError("drums.mid has a data byte without MIDI running status")
+            stream.seek(-1, 1)
+            status = running_status
+        if status < 0xF0:
+            running_status = status
+            data_length = 1 if status >> 4 in (0xC, 0xD) else 2
+            for _ in range(data_length):
+                if _midi_byte(stream, end) >= 0x80:
+                    raise ValueError("drums.mid has a status byte in MIDI channel data")
+            continue
+
+        running_status = 0
+        if status not in (0xF0, 0xF7, 0xFF):
+            raise ValueError("drums.mid has an unsupported MIDI event status")
+        subtype = _midi_byte(stream, end) if status == 0xFF else None
+        length = _midi_vlq(stream, end)
+        next_event = stream.tell() + length
+        if subtype == 0x2F and length == 0 and next_event == end:
+            return initial_tempo
+        if subtype == 0x2F:
+            break
+        if next_event > end:
+            raise ValueError("drums.mid has an event extending past the MIDI track")
+        if subtype == 0x51:
+            if length != 3 or not (tempo := int.from_bytes(stream.read(3), "big")):
+                raise ValueError("drums.mid has an invalid MIDI tempo event")
+            if tick == 0:
+                initial_tempo = tempo
+        if subtype == 0x58 and length != 4:
+            raise ValueError("drums.mid has an invalid MIDI time signature")
+        stream.seek(next_event)
+    raise ValueError("drums.mid track is missing its end-of-track marker")
 
 
 def _validate_wav(path: Path, *, channels: int, frames: int, silent: bool = False) -> None:
@@ -220,6 +287,14 @@ def _validate_chart(
         raise ValueError("set.def does not contain the expected title and Drums chart reference")
 
     chart_text = _read_utf8_lf(output_dir / "chart.dtx", allow_bom=True)
+    if any(
+        (header := HEADER_RE.match(line.strip()))
+        and line.lstrip().startswith("*")
+        and len(header["key"]) == 5
+        and header["key"][:3].isdigit()
+        for line in chart_text.splitlines()
+    ):
+        raise ValueError("chart pattern directives must start with #")
     bpm_headers = [
         line
         for line in chart_text.splitlines()
@@ -257,12 +332,6 @@ def _validate_chart(
     if measure != max(audio_measure, last_event_measure) or chart.measure_lengths != {measure: 1.0}:
         raise ValueError("chart does not contain a final measure-length marker covering the mix")
 
-    timing = build_dtx_timing_map(chart)
-    end_seconds = timing.measure_end_sec(measure)
-    # The shared measure calculation permits a 1e-9 bar rounding tolerance.
-    if timing.time_sec(bgm) != 0 or end_seconds + 1e-9 * 240 / bpm < frames / SAMPLE_RATE:
-        raise ValueError("chart timing does not cover the mix from time zero")
-
 
 def _validate_zip(output_dir: Path) -> None:
     try:
@@ -281,5 +350,5 @@ def _validate_zip(output_dir: Path) -> None:
                         raise ValueError(
                             f"package ZIP member differs from output file: {item.filename}"
                         )
-    except (zipfile.BadZipFile, RuntimeError, NotImplementedError) as error:
+    except (zipfile.BadZipFile, RuntimeError, zlib.error) as error:
         raise ValueError("invalid package ZIP") from error

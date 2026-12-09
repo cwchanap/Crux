@@ -39,6 +39,7 @@ _ROOT = Path(__file__).resolve().parents[2]
 _SPLEETER_MANIFEST = _ROOT / "runtime/separators/spleeter/checkpoint.json"
 _SPLEETER_SCRIPT = Path(__file__).with_name("spleeter_worker.py")
 _DEVICE_TIMEOUT = 120.0
+_SPLEETER_DOWNLOAD_TIMEOUT = 600.0
 _TORCH_PROBE = """
 import sys
 
@@ -123,9 +124,7 @@ def prepare_runtime(
     checkpoint_path = model_cache / "muscriptor"
 
     model_cache.mkdir(parents=True, exist_ok=True)
-    # Spleeter's provider leaves a partial directory on a failed download.
-    # Serialize preflight across workers sharing one cache and publish only
-    # after inventory verification. The OS drops the lock on cancellation.
+    # Serialize acquisition across jobs and publish only verified caches.
     with (model_cache / ".preflight.lock").open("a", encoding="utf-8") as cache_lock:
         fcntl.flock(cache_lock, fcntl.LOCK_EX)
         missing_spleeter = not _spleeter_cache_exists(spleeter_root)
@@ -163,19 +162,8 @@ def prepare_runtime(
                 _get_spleeter_checkpoint(
                     spleeter_python, {**environment, "MODEL_PATH": str(staged_root)}, log=log
                 )
-                # The official release includes this macOS metadata sidecar. Remove it
-                # only from a fresh extraction and verify every remaining entry as usual.
-                sidecar = staged_root / "4stems" / "._checkpoint"
-                if (
-                    not sidecar.parent.is_symlink()
-                    and not sidecar.is_symlink()
-                    and sidecar.is_file()
-                ):
-                    sidecar.unlink()
                 _verify_spleeter_cache(staged_root, expected_spleeter, repair_path=spleeter_root)
                 os.replace(staged_root, spleeter_root)
-        else:
-            _get_spleeter_checkpoint(spleeter_python, environment, log=log)
 
     return PreparedRuntime(
         checkpoint_path=checkpoint_path,
@@ -244,9 +232,6 @@ def _make_spleeter_environment(
     else:
         environment = build_spleeter_environment(python, model_root)
     environment.update(
-        GITHUB_HOST="https://github.com",
-        GITHUB_REPOSITORY="deezer/spleeter",
-        GITHUB_RELEASE=str(manifest["model_release"]),
         SPLEETER_PACKAGE_VERSION=str(manifest["package_version"]),
         SPLEETER_DEVICE=device,
     )
@@ -291,10 +276,18 @@ def _get_spleeter_checkpoint(
     spleeter_python: Path, environment: dict[str, str], *, log: Callable[[str], None] | None
 ) -> None:
     _run_checked(
-        [str(spleeter_python), "-I", "-u", str(_SPLEETER_SCRIPT), "checkpoint"],
+        [
+            str(spleeter_python),
+            "-I",
+            "-u",
+            str(_SPLEETER_SCRIPT),
+            "checkpoint",
+            str(_SPLEETER_MANIFEST),
+        ],
         env=environment,
         log=log,
         action="Spleeter checkpoint preparation",
+        timeout=_SPLEETER_DOWNLOAD_TIMEOUT,
     )
 
 

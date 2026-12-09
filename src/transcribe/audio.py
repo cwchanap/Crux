@@ -47,6 +47,7 @@ def decode_mix(
 ) -> WavInfo:
     """Decode one MP3/M4A stream to the exact stereo PCM16 WAV used for playback."""
     expected_format = source_suffix(source.name)[1:]
+    demuxer = "mp3" if expected_format == "mp3" else "mov"
     try:
         result = run_logged_process(
             [
@@ -59,6 +60,8 @@ def decode_mix(
                 "stream=codec_name:format=format_name",
                 "-of",
                 "json",
+                "-format_whitelist",
+                demuxer,
                 str(source.resolve()),
             ]
         )
@@ -91,6 +94,8 @@ def decode_mix(
                 "-xerror",
                 "-err_detect",
                 "explode",
+                "-format_whitelist",
+                demuxer,
                 "-i",
                 str(source.resolve()),
                 "-map",

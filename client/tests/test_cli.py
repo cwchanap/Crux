@@ -5,6 +5,7 @@ import importlib
 import json
 import subprocess
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
@@ -142,12 +143,13 @@ def docker_publication(
     output = tmp_path / "out"
     job = JobSpec("a" * 64, source.name, source.stem, None, DEFAULT_CPU_IMAGE, device="cpu")
 
-    def worker(_job: JobSpec, _source: Path, staging: Path, _cache: Path, _spec: Path) -> None:
+    def worker(_job, _source, staging, _cache, _spec, *, docker):
+        assert docker == ("docker", "--host", "unix:///test-docker.sock")
         for name in RUN_ARTIFACTS:
             contents = '{"status":"success"}' if name == "run.json" else f"worker {name}"
             (staging / name).write_text(contents, encoding="utf-8")
 
-    monkeypatch.setattr(docker, "_require_local_docker", lambda: None)
+    monkeypatch.setattr(docker, "_require_local_docker", lambda: "unix:///test-docker.sock")
     monkeypatch.setattr(docker, "_cache_directory", lambda: tmp_path / "cache")
     monkeypatch.setattr(docker, "_run_container", worker)
     monkeypatch.setattr(docker, "validate_package", lambda *_args, **_kwargs: None)
@@ -198,6 +200,112 @@ def test_docker_publish_rolls_back_an_interrupt_after_creating_a_destination(
     assert {path.name for path in output.iterdir()} == {"run.json", "pipeline.log"}
     assert json.loads((output / "run.json").read_bytes())["status"] == "cancelled"
     assert (output / "pipeline.log").read_text(encoding="utf-8") == "worker pipeline.log"
+
+
+def test_docker_rollback_preserves_replacement_after_identity_check(
+    docker_publication: tuple[JobSpec, Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job, source, output = docker_publication
+    publish = docker._publish_file
+    rename = Path.rename
+    replacement = output.parent / "replacement"
+    replacement.write_text("external chart", encoding="utf-8")
+
+    def publish_with_interrupt(staged, destination):
+        publish(staged, destination)
+        if destination.name == "drums.mid":
+            raise KeyboardInterrupt
+
+    def replace_during_rollback(path, target):
+        if path == output / "chart.dtx" and target.parent.name.startswith("crux-rollback-"):
+            replacement.replace(path)
+        return rename(path, target)
+
+    monkeypatch.setattr(docker, "_publish_file", publish_with_interrupt)
+    monkeypatch.setattr(Path, "rename", replace_during_rollback)
+    with pytest.raises(KeyboardInterrupt):
+        docker.run_docker(job, source, output)
+
+    assert (output / "chart.dtx").read_text(encoding="utf-8") == "external chart"
+    (diagnostics,) = output.glob("crux-diagnostics-*")
+    assert json.loads((diagnostics / "run.json").read_bytes())["status"] == "cancelled"
+    assert {path.name for path in output.iterdir()} == {"chart.dtx", diagnostics.name}
+
+
+@pytest.mark.parametrize(
+    "outcome", ["success", "interrupt", "worker-error", "invalid-create", "unowned", "remove-error"]
+)
+def test_docker_pins_endpoint_through_creation_and_cleanup(tmp_path, monkeypatch, outcome):
+    source = tmp_path / "song.mp3"
+    output = tmp_path / "out"
+    job = JobSpec("a" * 64, source.name, source.stem, None, DEFAULT_CPU_IMAGE, device="cpu")
+    staging = output / ".crux-work"
+    monkeypatch.delenv("DOCKER_CONTEXT", raising=False)
+    monkeypatch.delenv("DOCKER_HOST", raising=False)
+    calls = []
+    endpoint = "unix:///first.sock"
+    owner = None
+
+    def run(args, **kwargs):
+        nonlocal owner
+        calls.append(args)
+        if args[1] == "context":
+            result = endpoint
+        elif args[3] == "create":
+            monkeypatch.setenv("DOCKER_CONTEXT", "different")
+            owner = args[args.index("--label") + 1].split("=")[-1]
+            result = "invalid id" if outcome in ("invalid-create", "unowned") else "a" * 64
+        elif args[3] == "inspect":
+            result = f"{'a' * 64} {owner if outcome == 'invalid-create' else 'unowned'}"
+        else:
+            result = ""
+        status = int(args[1] != "context" and args[3] == "rm" and outcome == "remove-error")
+        return subprocess.CompletedProcess(args, status, result)
+
+    class Process:
+        def __init__(self, args, **kwargs):
+            calls.append(args)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def wait(self):
+            if outcome == "interrupt":
+                raise KeyboardInterrupt
+            return 17 if outcome == "worker-error" else 0
+
+        def poll(self):
+            return 0
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(subprocess, "Popen", Process)
+    pinned = docker._require_local_docker()
+    outcomes = {
+        "success": (None, ["create", "start", "rm"]),
+        "interrupt": (KeyboardInterrupt, ["create", "start", "stop", "rm"]),
+        "worker-error": (docker.DockerProcessError, ["create", "start", "rm"]),
+        "invalid-create": (ValueError, ["create", "inspect", "rm"]),
+        "unowned": (ValueError, ["create", "inspect"]),
+        "remove-error": (RuntimeError, ["create", "start", "rm"]),
+    }
+    error, ops = outcomes[outcome]
+    context = pytest.raises(error) if error is not None else nullcontext()
+    with context:
+        docker._run_container(
+            job,
+            source,
+            staging,
+            output / "cache",
+            staging / "spec.json",
+            docker=("docker", "--host", pinned),
+        )
+
+    assert calls[0][:3] == ["docker", "context", "inspect"]
+    assert [args[3] for args in calls[1:]] == ops
+    assert all(args[:3] == ["docker", "--host", endpoint] for args in calls[1:])
 
 
 def test_client_delegates_only_requested_legacy_commands(monkeypatch: pytest.MonkeyPatch) -> None:

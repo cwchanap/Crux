@@ -7,9 +7,10 @@ import pytest
 from crux_client.contract import MIDI_RESOLUTION, PACKAGE_MEMBERS, SAMPLE_RATE
 from crux_client.dtx_parser import parse_dtx_file
 from crux_client.set_def_parser import parse_set_def_bytes
+from crux_client.validation import _validate_chart
 
 from src.benchmark.backends.base import NativeEvent
-from src.transcribe.package import write_package
+from src.transcribe.package import _convert_midi, write_package
 
 
 def _native_event(onset: float, pitch: int | None) -> NativeEvent:
@@ -140,6 +141,8 @@ def test_package_preserves_native_midi_and_converter_diagnostics(tmp_path: Path)
     [
         (3_276_000, 42, None, 12),
         (3_276_001, 42, None, 13),
+        (3_263_400, 120, None, 36),
+        (3_263_400, 120.00000000324324, None, 36),
         (70_560, 150, 1919.4 / 1200, 1),
         (441_000, 24_000, 9.99, 999),
         (441_001, 24_000, None, None),
@@ -160,15 +163,33 @@ def test_package_outro_coverage_at_bar_and_measure_limits(
 
     result = write_package(events, decoded, frames, bpm, " \n\x01 ", output)
     chart = parse_dtx_file(output / "chart.dtx")
+    midi = mido.MidiFile(output / "drums.mid")
+    tempo = next(event.tempo for event in midi.tracks[0] if event.type == "set_tempo")
+    assert result.midi["initial_tempo_bpm"] == mido.tempo2bpm(tempo)
+    if bpm == 42:
+        assert result.midi["initial_tempo_bpm"] != bpm
     assert chart.title == "Untitled"
     assert result.converter["final_measure"] == expected_final
     assert chart.measure_lengths == {expected_final: 1}
+    _validate_chart(output, chart.title, frames, bpm, expected_final, len(chart.events))
     assert [(event.measure, event.position) for event in chart.events] == (
         [] if onset is None else [(expected_final, 0)]
     )
     assert [(event.measure, event.position, event.note_id) for event in chart.bgm_events] == [
         (0, 0, "02")
     ]
+
+
+@pytest.mark.parametrize("duration", [1.5, 8])
+def test_bridge_rejects_midi_outside_worker_timing_profile(tmp_path: Path, duration: float):
+    midi_path = tmp_path / "drums.mid"
+    midi = mido.MidiFile(ticks_per_beat=MIDI_RESOLUTION)
+    track = midi.add_track()
+    track.append(mido.MetaMessage("time_signature", numerator=3, denominator=4))
+    track.append(mido.Message("note_on", channel=9, note=36, velocity=100, time=720))
+    midi.save(midi_path)
+    with pytest.raises(RuntimeError, match="constant-tempo MIDI in 4/4"):
+        _convert_midi(midi_path, "Three quarters", 120, int(duration * SAMPLE_RATE))
 
 
 def test_package_rejects_a_midi_onset_quantized_past_measure_999(tmp_path: Path):

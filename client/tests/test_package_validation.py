@@ -5,7 +5,7 @@ import shutil
 import warnings
 import wave
 from pathlib import Path
-from zipfile import ZipFile
+from zipfile import ZIP_DEFLATED, ZipFile
 
 import pytest
 from crux_client import docker
@@ -102,6 +102,7 @@ def test_validate_package_checks_job_identity(package: tuple[Path, JobSpec]) -> 
     ("name", "old", "new", "expected"),
     [
         ("chart.dtx", b"#00001: 02000000", b"#00001: 00020000", "at the start of measure zero"),
+        ("chart.dtx", b"#00001: 02000000", b"*00001: 02000000", "directives must start with #"),
         ("chart.dtx", b"#00002: 1", b"#00102: 1", "final measure-length marker"),
         ("chart.dtx", b"#00011: 00010000", b"#00011: 00020000", "drum notes must reference"),
         ("chart.dtx", b"#00011: 00010000", b"#00011: 0001000000", "outside the 1/192 grid"),
@@ -135,6 +136,7 @@ def test_validate_package_rejects_bad_chart_references(
         (_MIDI_FIXTURE.replace(b"\x01\xe0MTrk", b"\x00\x60MTrk"), "480 ticks per beat"),
         (_MIDI_FIXTURE[:-2], "invalid or truncated MIDI track"),
         (_MIDI_FIXTURE[:-1] + b"\x01", "missing its end-of-track marker"),
+        (_MIDI_FIXTURE[:23] + b"\x31" + _MIDI_FIXTURE[24:], "without MIDI running status"),
     ],
 )
 def test_validate_package_rejects_invalid_midi_in_matching_zip(
@@ -219,6 +221,21 @@ def test_validate_package_checks_that_zip_matches_output(package: tuple[Path, Jo
         validate_package(output, job=job)
 
 
+def test_validate_package_reports_corrupt_deflate_data(package: tuple[Path, JobSpec]) -> None:
+    output, job = package
+    path = output / "package.zip"
+    with ZipFile(path, "w", compression=ZIP_DEFLATED) as archive:
+        for name in PACKAGE_MEMBERS:
+            archive.write(output / name, name)
+    data = bytearray(path.read_bytes())
+    name_size = int.from_bytes(data[26:28], "little")
+    extra_size = int.from_bytes(data[28:30], "little")
+    data[30 + name_size + extra_size] |= 0b110  # Invalid deflate block type.
+    path.write_bytes(data)
+    with pytest.raises(ValueError, match="invalid package ZIP"):
+        validate_package(output, job=job)
+
+
 def test_docker_client_publishes_only_validated_output(
     package: tuple[Path, JobSpec], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -227,13 +244,13 @@ def test_docker_client_publishes_only_validated_output(
     cache = prepared / "cache"
 
     def controlled_worker(
-        actual_job: JobSpec, source: Path, staging: Path, cache: Path, spec: Path
+        actual_job: JobSpec, source: Path, staging: Path, cache: Path, spec: Path, *, docker
     ) -> None:
         assert actual_job == JobSpec.read(spec) == job
         for name in RUN_ARTIFACTS:
             shutil.copyfile(prepared / name, staging / name)
 
-    monkeypatch.setattr(docker, "_require_local_docker", lambda: None)
+    monkeypatch.setattr(docker, "_require_local_docker", lambda: "unix:///test.sock")
     monkeypatch.setattr(docker, "_cache_directory", lambda: cache)
     monkeypatch.setattr(docker, "_run_container", controlled_worker)
     docker.run_docker(job, prepared / "test.mp3", output)

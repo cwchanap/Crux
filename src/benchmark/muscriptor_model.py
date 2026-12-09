@@ -12,7 +12,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Literal
 
-from src.benchmark.artifact_io import read_regular_file_no_follow
+from src.benchmark.artifact_io import open_regular_file_no_follow, read_regular_file_no_follow
 from src.benchmark.backend_identity import (
     StrictJsonError,
     canonical_json_bytes,
@@ -294,15 +294,23 @@ def _numeric_float(value: object, field: str) -> float:
 
 
 def _verify_file(path: Path, *, expected_sha256: str, expected_length: int, field: str) -> None:
+    size = 0
+    digest = hashlib.sha256()
     try:
         if not stat.S_ISREG(path.lstat().st_mode):
             raise MuscriptorModelLockError(f"{field} file is unavailable")
-        content = read_regular_file_no_follow(path)
+        with open_regular_file_no_follow(path) as stream:
+            while block := stream.read(1024 * 1024):
+                size += len(block)
+                if size > expected_length:
+                    break
+                digest.update(block)
     except (OSError, TypeError):
         raise MuscriptorModelLockError(f"{field} file is unavailable") from None
-    verify_muscriptor_checkpoint_bytes(
-        content, expected_sha256=expected_sha256, expected_length=expected_length, field=field
-    )
+    if size != expected_length:
+        raise MuscriptorModelLockError(f"{field} file byte length differs")
+    if digest.hexdigest() != expected_sha256:
+        raise MuscriptorModelLockError(f"{field} file SHA-256 differs")
 
 
 def verify_muscriptor_checkpoint_bytes(
