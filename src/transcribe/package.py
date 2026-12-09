@@ -25,6 +25,7 @@ from crux_client.contract import (
     normalize_title,
     validate_bpm,
 )
+from crux_client.validation import validate_midi
 
 from src.benchmark.backends.base import NativeEvent
 
@@ -171,7 +172,7 @@ def _write_midi(
     )
     return {
         "resolution": MIDI_RESOLUTION,
-        "initial_tempo_bpm": bpm,
+        "initial_tempo_bpm": validate_midi(path),
         "native_event_count": len(valid) + outside_source + invalid_pitch,
         "written_note_count": len(drums.notes),
         "outside_source_count": outside_source,

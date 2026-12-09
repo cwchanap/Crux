@@ -4,6 +4,7 @@ import struct
 import subprocess
 from pathlib import Path
 
+import librosa
 import numpy as np
 import pytest
 import soundfile
@@ -17,12 +18,19 @@ from src.transcribe.audio import (
 )
 
 
+def require_encoder(name: str) -> None:
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("FFmpeg and FFprobe are required")
+    encoders = subprocess.check_output(["ffmpeg", "-hide_banner", "-encoders"], text=True)
+    if not any(line.split()[1:2] == [name] for line in encoders.splitlines()):
+        pytest.skip(f"FFmpeg encoder {name} is required to build this fixture")
+
+
 @pytest.mark.parametrize(
     ("suffix", "encoder"), [("mp3", "libmp3lame"), ("m4a", "aac"), ("m4a", "alac")]
 )
 def test_decode_mix_supports_mp3_and_m4a(tmp_path: Path, suffix: str, encoder: str) -> None:
-    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
-        pytest.skip("FFmpeg and FFprobe are required")
+    require_encoder(encoder)
     source = tmp_path / f"test.{suffix}"
     subprocess.run(
         [
@@ -50,8 +58,7 @@ def test_decode_mix_supports_mp3_and_m4a(tmp_path: Path, suffix: str, encoder: s
 
 
 def test_decode_mix_rejects_mpeg_layer_2_with_mp3_extension(tmp_path: Path) -> None:
-    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
-        pytest.skip("FFmpeg and FFprobe are required")
+    require_encoder("mp2")
     source = tmp_path / "test.mp3"
     subprocess.run(
         [
@@ -135,10 +142,16 @@ def test_prepare_drums_preserves_original_and_prepared_identities(tmp_path: Path
     assert prepared.sample_width_bytes == 2
 
 
-def test_bpm_override_and_quiet_mix_fallback(tmp_path: Path) -> None:
+def test_bpm_override_estimate_and_quiet_mix_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     mix = tmp_path / "mix.wav"
     assert resolve_bpm(mix, 146) == (146, None)
     soundfile.write(mix, np.zeros(SAMPLE_RATE), SAMPLE_RATE)
     bpm, warning = resolve_bpm(mix, None)
     assert bpm == 120
     assert warning and "Using 120 BPM" in warning
+    monkeypatch.setattr(
+        librosa.beat, "beat_track", lambda **kwargs: (np.array([146.5]), np.array([0]))
+    )
+    assert resolve_bpm(mix, None) == (146.5, None)

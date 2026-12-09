@@ -10,7 +10,7 @@ import signal
 import sys
 import warnings
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory, TemporaryFile
 from typing import Any
@@ -254,7 +254,8 @@ def run_job(
             log(report["error"])
             return 1
 
-        log("Transcription complete")
+        with suppress(OSError):
+            log("Transcription complete")
         return 0
 
 

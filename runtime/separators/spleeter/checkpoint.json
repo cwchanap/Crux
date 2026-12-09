@@ -7,6 +7,8 @@
   "repository_url": "https://github.com/deezer/spleeter",
   "repository_revision": "64daa5a9172aa33ba155f051184528c4e969ad8e",
   "model_release": "v1.4.0",
+  "archive_sha256": "3adb4a50ad4eb18c7c4d65fcf4cf2367a07d48408a5eb7d03cd20067429dfaa8",
+  "archive_byte_length": 146308147,
   "code_license": "MIT",
   "model_license": "MIT",
   "provenance": {

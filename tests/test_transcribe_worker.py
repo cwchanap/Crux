@@ -1,6 +1,7 @@
 import json
 import os
 import shutil
+import sys
 import warnings
 import wave
 from pathlib import Path
@@ -24,9 +25,19 @@ def _configure_job(tmp_path, monkeypatch, device="cuda"):
     return job, source, tmp_path / "output", tmp_path / "cache", Path("isolated-spleeter")
 
 
-@pytest.mark.parametrize(("device", "fails"), [("cuda", False), ("cpu", False), ("cpu", True)])
+@pytest.mark.parametrize(
+    ("device", "failure"),
+    [
+        ("cuda", None),
+        ("cpu", None),
+        ("cpu", "infer"),
+        ("cpu", "validate"),
+        ("cpu", "stdout"),
+        ("cpu", "cancelled"),
+    ],
+)
 def test_worker_preserves_inference_warnings_and_validates_success(
-    tmp_path, monkeypatch, capsys, device, fails
+    tmp_path, monkeypatch, capsys, device, failure
 ):
     job, source, output, cache, spleeter = _configure_job(tmp_path, monkeypatch, device)
     monkeypatch.setenv("HF_HOME", str(tmp_path / "shared-hub"))
@@ -75,7 +86,9 @@ def test_worker_preserves_inference_warnings_and_validates_success(
             assert audio.source_audio_sha256 == job.source_sha256
             assert audio.input_audio_sha256 != job.source_sha256
             warnings.warn(f"{message} ({token})", RuntimeWarning, stacklevel=2)
-            if fails:
+            if failure == "cancelled":
+                raise KeyboardInterrupt
+            if failure == "infer":
                 raise RuntimeError("controlled inference failure")
             return SimpleNamespace(
                 events=(NativeEvent(0.025, "drums:midi_36", None, 36, {}, None, None),)
@@ -86,15 +99,26 @@ def test_worker_preserves_inference_warnings_and_validates_success(
 
     def check_package(directory, *, job, report):
         assert json.loads((directory / "run.json").read_text())["status"] == "running"
+        if failure == "validate":
+            raise ValueError("controlled validation failure")
         return validate_package(directory, job=job, report=report)
 
     monkeypatch.setattr(worker, "prepare_runtime", prepare_runtime)
     monkeypatch.setattr(worker, "decode_mix", decode)
     monkeypatch.setattr(worker, "MuscriptorBackend", FakeBackend)
     monkeypatch.setattr(worker, "validate_package", check_package)
+    if failure == "stdout":
+
+        def print_with_closed_stdout(message, **kwargs):
+            if message == "Transcription complete" and "file" not in kwargs:
+                raise BrokenPipeError("closed stdout")
+            print(message, **kwargs)
+
+        monkeypatch.setattr(worker, "print", print_with_closed_stdout, raising=False)
 
     previous_showwarning = warnings.showwarning
-    assert worker.run_job(job, source, output, cache, spleeter) == int(fails)
+    status = {"infer": 1, "validate": 1, "cancelled": 130}.get(failure, 0)
+    assert worker.run_job(job, source, output, cache, spleeter) == status
     assert warnings.showwarning is previous_showwarning
     assert os.environ["CUDA_VISIBLE_DEVICES"] == "0"
     report_text = (output / "run.json").read_text(encoding="utf-8")
@@ -106,10 +130,18 @@ def test_worker_preserves_inference_warnings_and_validates_success(
     console = capsys.readouterr()
     assert f"warning: {warning}" in console.out
     assert all(token not in text for text in (report_text, log, console.out, console.err))
-    if fails:
-        assert report["status"] == report["stages"]["infer"] == "failed"
-        assert report["error"] == "controlled inference failure"
+    if failure == "cancelled":
+        assert report["status"] == report["stages"]["infer"] == "cancelled"
         assert not (output / "package.zip").exists()
+        return
+    if failure in ("infer", "validate"):
+        assert report["status"] == report["stages"][failure] == "failed"
+        if failure == "infer":
+            assert report["error"] == "controlled inference failure"
+            assert not (output / "package.zip").exists()
+        else:
+            assert report["error"] == "controlled validation failure"
+            assert (output / "package.zip").is_file()
         return
 
     report = validate_package(output, job=job)
@@ -142,3 +174,28 @@ def test_worker_records_redacted_preflight_failure_before_decoding(tmp_path, mon
     assert report["error"] == "controlled failure for [redacted]"
     assert sentinel not in (output / "pipeline.log").read_text()
     assert not (output / "package.zip").exists()
+
+
+def test_worker_cli_rejects_an_invalid_job_before_preflight(tmp_path, monkeypatch, capsys):
+    job_path = tmp_path / "job.json"
+    job_path.write_text('{"schema":"unknown"}', encoding="utf-8")
+    output = tmp_path / "out"
+    monkeypatch.setattr(worker.signal, "signal", lambda *args: None)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "src.transcribe",
+            "--job",
+            str(job_path),
+            "--input",
+            str(tmp_path / "song.mp3"),
+            "--output",
+            str(output),
+            "--model-cache",
+            str(tmp_path / "cache"),
+        ],
+    )
+    assert worker.main() == 1
+    assert "unsupported transcription job schema" in capsys.readouterr().err
+    assert not output.exists()

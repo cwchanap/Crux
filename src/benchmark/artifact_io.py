@@ -6,8 +6,11 @@ import hashlib
 import os
 import secrets
 import stat
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import BinaryIO
 
 
 class ArtifactPublicationError(OSError):
@@ -22,16 +25,23 @@ class PublishedArtifact:
 
 def read_regular_file_no_follow(path: Path) -> bytes:
     """Read one regular file while rejecting a symlink at the leaf path."""
+    with open_regular_file_no_follow(path) as stream:
+        return stream.read()
+
+
+@contextmanager
+def open_regular_file_no_follow(path: Path) -> Iterator[BinaryIO]:
+    """Open one regular file for streaming without following a leaf symlink."""
     if not isinstance(path, Path):
         raise TypeError("path must be a Path")
     no_follow = getattr(os, "O_NOFOLLOW", 0)
     close_on_exec = getattr(os, "O_CLOEXEC", 0)
     nonblocking = getattr(os, "O_NONBLOCK", 0)
     descriptor = os.open(path, os.O_RDONLY | no_follow | close_on_exec | nonblocking)
-    try:
-        return _read_regular_file_descriptor(descriptor)
-    finally:
-        os.close(descriptor)
+    with os.fdopen(descriptor, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise OSError("artifact is not a regular file")
+        yield stream
 
 
 def publish_immutable_file(path: Path, content: bytes) -> PublishedArtifact:
