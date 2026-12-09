@@ -180,7 +180,7 @@ def _cache_directory() -> Path:
 
 
 def _require_local_docker() -> str:
-    endpoint = None if os.environ.get("DOCKER_CONTEXT") else os.environ.get("DOCKER_HOST")
+    endpoint = os.environ.get("DOCKER_HOST")
     if not endpoint:
         endpoint = _capture_docker(
             "context", "inspect", "--format", '{{(index .Endpoints "docker").Host}}'

@@ -232,6 +232,17 @@ def test_docker_rollback_preserves_replacement_after_identity_check(
     assert {path.name for path in output.iterdir()} == {"chart.dtx", diagnostics.name}
 
 
+def test_docker_host_takes_precedence_over_context(monkeypatch):
+    monkeypatch.setenv("DOCKER_CONTEXT", "alternate")
+    monkeypatch.setenv("DOCKER_HOST", "unix:///configured.sock")
+
+    def unexpected_context(*args, **kwargs):
+        pytest.fail("An explicit DOCKER_HOST does not require context inspection")
+
+    monkeypatch.setattr(docker, "_capture_docker", unexpected_context)
+    assert docker._require_local_docker() == "unix:///configured.sock"
+
+
 @pytest.mark.parametrize(
     "outcome", ["success", "interrupt", "worker-error", "invalid-create", "unowned", "remove-error"]
 )

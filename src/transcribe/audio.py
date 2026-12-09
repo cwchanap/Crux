@@ -13,7 +13,7 @@ from pathlib import Path
 import librosa
 import numpy as np
 import soundfile
-from crux_client.contract import DEFAULT_BPM, source_suffix
+from crux_client.contract import DEFAULT_BPM, source_suffix, validate_bpm
 
 from src.audio_io import SAMPLE_RATE, write_mono_pcm16
 from src.benchmark.backends import CanonicalAudio
@@ -213,9 +213,7 @@ def resolve_bpm(mix_path: Path, override: float | None) -> tuple[float, str | No
     try:
         samples, sample_rate = librosa.load(mix_path, mono=True)
         tempo, _ = librosa.beat.beat_track(y=samples, sr=sample_rate)
-        estimate = float(np.asarray(tempo).item())
-        if math.isfinite(estimate) and estimate > 0:
-            return estimate, None
+        return validate_bpm(float(np.asarray(tempo).item())), None
     except Exception:  # pylint: disable=broad-exception-caught
         # A failed estimate takes the same fallback as an undetectable tempo.
         pass
