@@ -79,6 +79,16 @@ Pass a new or empty output directory. The five playable files appear beside `pac
 which contains them at its root. `run.json` records the inputs, model and converter
 identities, tempo, warnings and stage outcomes. `pipeline.log` records worker output.
 
+DTXWeb's editor honors the chart's UTF-8 BOM when importing a folder. For browser
+acceptance, extract `package.zip` from a Japanese-titled input such as `紅蓮華.mp3`
+and use **Import Folder** in `/editor`. Verify that `chart.dtx` opens with the exact
+title `紅蓮華`, renders the chart, and advances the preview with BGM.
+
+At the pinned DTXWeb revision `2e5c1328`, a folder with one chart imports into the
+workspace without opening the chart. **Switch DTX** appears for workspaces with
+multiple charts. The separate ZIP parser reads `set.def` as UTF-8 and can garble the
+chart title by decoding `chart.dtx` as Shift-JIS.
+
 The persistent cache is under `${XDG_CACHE_HOME:-$HOME/.cache}/crux` on Linux or
 `%LOCALAPPDATA%\crux` on Windows. For a Spleeter inventory mismatch, move the
 `models/spleeter` directory out of that cache before rerunning with the token set.

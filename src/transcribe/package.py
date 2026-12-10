@@ -74,8 +74,8 @@ def write_package(
         midi_path = staging / "drums.mid"
         midi, midi_warnings = _write_midi(events, decoded_frames, bpm, midi_path)
         converted = _convert_midi(midi_path, title, bpm, decoded_frames)
-        # DTXWeb's folder importer uses the BOM to choose UTF-8. Keeping it on
-        # a line by itself also lets older readers find the first directive.
+        # DTXWeb's editor folder importer honors the UTF-8 BOM. Keep #TITLE on
+        # its own line for readers that leave the BOM in place.
         (staging / "chart.dtx").write_text(
             "\n" + converted["dtx_text"], encoding="utf-8-sig", newline="\n"
         )
