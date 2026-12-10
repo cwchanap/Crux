@@ -10,8 +10,11 @@ import re
 import secrets
 import time
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from socket import SHUT_RDWR
+from threading import Timer
 from typing import Any
 from urllib.parse import SplitResult, urlencode, urlsplit, urlunsplit
 from uuid import uuid4
@@ -169,13 +172,31 @@ def _run_checkpoint(kernel_url: str, headers: dict[str, str], deadline: float) -
             query=urlencode({"session_id": session_id}),
         )
     )
+    watchdog = None
     try:
         with _connect_channels(channels_url, endpoint.netloc, headers, deadline) as socket:
+            # A synchronous WebSocket send (including a close frame) can block
+            # while holding the protocol lock. Interrupt the underlying I/O.
+            watchdog = Timer(deadline - time.monotonic(), _shutdown_channels, args=(socket,))
+            watchdog.daemon = True
+            watchdog.start()
             _KernelProbe(socket, session_id, deadline).run()
+        if time.monotonic() >= deadline:
+            raise TimeoutError
     except TimeoutError:
         raise JupyterProbeError("Jupyter kernel checkpoint timed out") from None
     except (OSError, ValueError, WebSocketException):
+        if time.monotonic() >= deadline:
+            raise JupyterProbeError("Jupyter kernel checkpoint timed out") from None
         raise JupyterProbeError("Jupyter kernel channels connection failed") from None
+    finally:
+        if watchdog is not None:
+            watchdog.cancel()
+
+
+def _shutdown_channels(connection: ClientConnection) -> None:
+    with suppress(OSError):
+        connection.socket.shutdown(SHUT_RDWR)
 
 
 def _connect_channels(
@@ -239,6 +260,8 @@ class _KernelProbe:
         channel: str = "shell",
         parent: dict[str, Any] | None = None,
     ) -> str:
+        if time.monotonic() >= self.deadline:
+            raise TimeoutError
         msg_id = uuid4().hex
         self.socket.send(
             json.dumps(
