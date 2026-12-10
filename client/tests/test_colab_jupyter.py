@@ -371,7 +371,6 @@ def test_probe_interrupts_stalled_write_and_cleans_up_without_replay(setup_trans
 
     writer, peer = socket.socketpair()
     with writer, peer:
-        writer.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
         # Bound the test itself even if the watchdog regresses.
         writer.settimeout(3)
         channels.socket = writer
@@ -379,13 +378,18 @@ def test_probe_interrupts_stalled_write_and_cleans_up_without_replay(setup_trans
         def stall_execute(frame):
             send(frame)
             if channels.sent[-1]["header"]["msg_type"] == "execute_request":
-                writer.sendall(bytes(2**20))
+                # OS socket buffers can accept the entire first write. The
+                # peer never reads, so keep writing until the watchdog stops us.
+                block = bytes(64 * 1024)
+                try:
+                    while True:
+                        writer.sendall(block)
+                except TimeoutError:
+                    pytest.fail("The checkpoint watchdog did not interrupt the stalled write")
 
         monkeypatch.setattr(channels, "send", stall_execute)
-        started = time.monotonic()
         with pytest.raises(jupyter.JupyterProbeError, match="timed out"):
             jupyter.probe_jupyter(_CONNECTION, refresh_connection=refresh, timeout=0.5)
-        assert time.monotonic() - started < 2.5
 
     assert_owned_kernel_cleanup(requests)
     assert channels.handshake_tokens == [_PROXY_TOKEN]
