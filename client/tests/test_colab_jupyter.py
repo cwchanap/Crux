@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import socket
+import time
 from collections import deque
 from contextlib import contextmanager
 from dataclasses import replace
@@ -361,6 +363,39 @@ def test_probe_requires_execute_reply_and_does_not_replay_after_timeout(setup_tr
     refresh.assert_not_called()
 
 
+def test_probe_interrupts_stalled_write_and_cleans_up_without_replay(setup_transport, monkeypatch):
+    channels = FakeChannels()
+    requests = setup_transport(channels)
+    refresh = Mock(return_value=_RENEWED)
+    send = channels.send
+
+    writer, peer = socket.socketpair()
+    with writer, peer:
+        writer.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+        # Bound the test itself even if the watchdog regresses.
+        writer.settimeout(3)
+        channels.socket = writer
+
+        def stall_execute(frame):
+            send(frame)
+            if channels.sent[-1]["header"]["msg_type"] == "execute_request":
+                writer.sendall(bytes(2**20))
+
+        monkeypatch.setattr(channels, "send", stall_execute)
+        started = time.monotonic()
+        with pytest.raises(jupyter.JupyterProbeError, match="timed out"):
+            jupyter.probe_jupyter(_CONNECTION, refresh_connection=refresh, timeout=0.5)
+        assert time.monotonic() - started < 2.5
+
+    assert_owned_kernel_cleanup(requests)
+    assert channels.handshake_tokens == [_PROXY_TOKEN]
+    assert [request["header"]["msg_type"] for request in channels.sent] == [
+        "kernel_info_request",
+        "execute_request",
+    ]
+    refresh.assert_not_called()
+
+
 def test_probe_reports_cleanup_unconfirmed_after_second_404(setup_transport):
     requests = setup_transport(FakeChannels(), delete_status=404)
     refresh = Mock(return_value=_RENEWED)
@@ -385,3 +420,41 @@ def test_probe_raises_cleanup_failure_inside_caller_exception_handler(setup_tran
 
     assert_owned_kernel_cleanup(requests)
     assert not hasattr(outer, "__notes__")
+
+
+@pytest.mark.parametrize("frame", [b"short", "{", "[]"])
+def test_malformed_kernel_frame_runs_cleanup(setup_transport, monkeypatch, frame):
+    channels = FakeChannels()
+    requests = setup_transport(channels)
+    monkeypatch.setattr(channels, "recv", lambda **_options: frame)
+    with pytest.raises(jupyter.JupyterProbeError, match="invalid"):
+        jupyter.probe_jupyter(_CONNECTION)
+    assert_owned_kernel_cleanup(requests)
+
+
+@pytest.mark.parametrize(
+    ("reply", "message"),
+    [
+        ({"status": "error"}, "did not complete"),
+        ({"status": "ok"}, "unexpected probe result"),
+    ],
+)
+def test_probe_rejects_invalid_execution_reply(setup_transport, monkeypatch, reply, message):
+    channels = FakeChannels()
+    requests = setup_transport(channels)
+
+    def complete(request, _result, *, idle_first):
+        channels.reply(request, "iopub", "status", {"execution_state": "idle"})
+        channels.reply(request, "shell", "execute_reply", reply)
+
+    monkeypatch.setattr(channels, "complete", complete)
+    with pytest.raises(jupyter.JupyterProbeError, match=message):
+        jupyter.probe_jupyter(_CONNECTION)
+    assert_owned_kernel_cleanup(requests)
+
+
+def test_expired_probe_does_not_send_another_request():
+    channels = FakeChannels()
+    with pytest.raises(TimeoutError):
+        jupyter._KernelProbe(channels, "test-session", time.monotonic() - 1).run()
+    assert not channels.sent

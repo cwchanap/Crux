@@ -374,7 +374,7 @@ def authorize_colab(
 
 def _authorize_desktop(
     config: dict[str, Any], cache: Path, *, open_browser: bool = True, port: int = 0
-) -> Any:
+) -> tuple[Any, bytes]:
     try:
         from google_auth_oauthlib.flow import InstalledAppFlow
     except ImportError:
@@ -417,8 +417,7 @@ def _authorize_desktop(
     granted = credentials.granted_scopes or credentials.scopes or ()
     if not credentials.refresh_token or COLAB_SCOPE not in granted:
         raise ColabError("Google did not grant refreshable Colab authorization")
-    _save_credential(cache, credentials)
-    return credentials
+    return credentials, _save_credential(cache, credentials)
 
 
 @contextmanager
@@ -443,7 +442,8 @@ def open_colab_api(
                 raise ColabError(
                     "the cached Colab OAuth credentials must be readable only by their owner"
                 )
-            saved = json.loads(cache.read_text(encoding="utf-8"))
+            snapshot = cache.read_bytes()
+            saved = json.loads(snapshot.decode("utf-8"))
             if saved.get("client_id") != installed["client_id"] or COLAB_SCOPE not in saved.get(
                 "scopes", []
             ):
@@ -455,9 +455,10 @@ def open_colab_api(
                 "invalid cached Colab OAuth grant. Run crux colab auth with the same options"
             ) from None
     else:
-        credentials = _authorize_desktop(config, cache)
+        credentials, snapshot = _authorize_desktop(config, cache)
 
     def access_token() -> str:
+        nonlocal snapshot
         if not credentials.valid:
             try:
                 request = Request()
@@ -472,7 +473,13 @@ def open_colab_api(
                 raise ColabError(
                     "could not refresh Colab OAuth authorization. Run crux colab auth"
                 ) from None
-            _save_credential(cache, credentials)
+            try:
+                snapshot = _save_credential(cache, credentials, expected=snapshot)
+            except ColabError:
+                logging.getLogger(__name__).warning(
+                    "Could not save refreshed Colab OAuth credentials. "
+                    "Using the refreshed token for this session."
+                )
         if not credentials.token:
             raise ColabError("Google did not return a Colab access token")
         return credentials.token
@@ -553,18 +560,37 @@ def _default_credentials_path() -> Path:
     return Path(root) / "crux" / "colab-credentials.json"
 
 
-def _save_credential(path: Path, credentials: Any) -> None:
+@contextmanager
+def _lock_credential_cache(path: Path) -> Iterator[None]:
+    # Lock a separate file so atomic replacement doesn't invalidate the lock.
+    with path.with_name(f"{path.name}.lock").open("ab") as lock:
+        if os.name == "nt":
+            import msvcrt
+
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+def _save_credential(path: Path, credentials: Any, *, expected: bytes | None = None) -> bytes:
+    payload = credentials.to_json(strip=["client_secret"]).encode("utf-8")
     try:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=path.parent, delete=False
-        ) as stream:
+        with _lock_credential_cache(path):
+            if expected is not None and (not path.exists() or path.read_bytes() != expected):
+                return expected
+            stream = NamedTemporaryFile(dir=path.parent, delete=False)
             temporary = Path(stream.name)
             try:
-                stream.write(credentials.to_json(strip=["client_secret"]))
-                stream.close()
+                with stream:
+                    stream.write(payload)
                 temporary.replace(path)
             finally:
                 temporary.unlink(missing_ok=True)
     except OSError:
         raise ColabError("could not save the local Colab OAuth credentials") from None
+    return payload

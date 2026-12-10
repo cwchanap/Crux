@@ -373,6 +373,79 @@ def test_colab_auth_saves_grant_for_check_and_sends_secrets_as_form_fields(
     assert json.loads(cache.read_bytes())["token"] == "refreshed-test-access"
 
 
+@pytest.mark.parametrize("cache_case", ["replace-fails", "new-grant", "lock-held"])
+def test_release_uses_refreshed_token_when_cache_cannot_be_updated(
+    tmp_path, monkeypatch, caplog, cache_case
+):
+    httpx = pytest.importorskip("httpx")
+    oauth = pytest.importorskip("google.oauth2.credentials")
+    desktop = tmp_path / "oauth.json"
+    config = _write_desktop(desktop)
+    cache = tmp_path / "credentials.json"
+    original = oauth.Credentials(
+        ACCESS_TOKEN,
+        refresh_token="original-test-grant",
+        token_uri=config["token_uri"],
+        client_id=config["client_id"],
+        scopes=[COLAB_SCOPE],
+        expiry=datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(hours=1),
+    )
+    colab_api._save_credential(cache, original)
+    allocation = Allocation.new(T4)
+    methods = []
+    needs_refresh = False
+    valid = oauth.Credentials.valid
+    monkeypatch.setattr(
+        oauth.Credentials, "valid", property(lambda creds: not needs_refresh and valid.fget(creds))
+    )
+
+    def refresh(creds, _request):
+        assert creds.refresh_token == "original-test-grant"
+        creds.token = "refreshed-test-token"
+        if cache_case == "new-grant":
+            colab_api._save_credential(cache, oauth.Credentials("new-sign-in-token"))
+        elif cache_case == "replace-fails":
+
+            def fail_replace(_path, target):
+                assert target == cache
+                raise PermissionError("synthetic cache failure")
+
+            monkeypatch.setattr(Path, "replace", fail_replace)
+
+    def handle(request):
+        nonlocal needs_refresh
+        methods.append(request.method)
+        if request.method == "DELETE":
+            assert request.headers["Authorization"] == "Bearer refreshed-test-token"
+            return httpx.Response(204)
+        assert request.headers["Authorization"] == f"Bearer {ACCESS_TOKEN}"
+        if request.method == "POST":
+            return httpx.Response(200, json=_finished(allocation).payload)
+        needs_refresh = True
+        return httpx.Response(200, json=_runtime(allocation).payload)
+
+    http_client = httpx.Client
+    monkeypatch.setattr(
+        httpx, "Client", lambda **kw: http_client(transport=httpx.MockTransport(handle), **kw)
+    )
+    monkeypatch.setattr(oauth.Credentials, "refresh", refresh)
+    with open_colab_api(desktop, cache) as api:
+        api.allocate(allocation)
+        if cache_case == "lock-held":
+            with colab_api._lock_credential_cache(cache):
+                assert api.release(allocation)
+        else:
+            assert api.release(allocation)
+
+    assert methods == ["POST", "GET", "DELETE"]
+    saved = json.loads(cache.read_bytes())
+    if cache_case == "new-grant":
+        assert saved["token"] == "new-sign-in-token"
+    else:
+        assert saved["token"] == ACCESS_TOKEN
+        assert "Using the refreshed token for this session" in caplog.text
+
+
 def test_colab_auth_keeps_previous_cache_on_failed_sign_in(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -396,3 +469,26 @@ def test_colab_auth_keeps_previous_cache_on_failed_sign_in(
     assert "private authorization response" not in output.err
     assert output.out == ""
     assert cache.read_text(encoding="utf-8") == "previous-grant"
+
+
+@pytest.mark.parametrize("payload", [[], None])
+def test_colab_rejects_malformed_api_documents(payload):
+    class MalformedResponse(Response):
+        def json(self):
+            if self.payload is None:
+                raise ValueError("untrusted response body")
+            return self.payload
+
+    api, _ = _client(MalformedResponse(payload))
+    with pytest.raises(ColabError, match="invalid (JSON|response object)"):
+        api.eligible_runtime_spec()
+
+
+@pytest.mark.parametrize("overrides", [{"token": ""}, {"url": "http://runtime.example"}])
+def test_colab_rejects_incomplete_or_insecure_runtime_connection(overrides):
+    allocation = Allocation.new(T4)
+    runtime = _runtime(allocation)
+    runtime.payload["connectionInfo"].update(overrides)
+    api, _ = _client(_finished(allocation), runtime)
+    with pytest.raises(ColabError, match="invalid or expired runtime connection"):
+        api.allocate(allocation)
