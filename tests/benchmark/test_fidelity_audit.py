@@ -201,3 +201,42 @@ def test_only_exact_prediction_overlay(tmp_path, monkeypatch):
         audit._overlay(item, root, [replace(audio, input_audio_sha256="0" * 64)])
     with pytest.raises(ValueError, match="digest"):
         audit._overlay(dict(item, prediction_artifact_sha256="0" * 64), root, [audio])
+
+
+def test_silent_and_corrupt_stems_cannot_change_source_findings(tmp_path, monkeypatch):
+    options = fixture_inputs(tmp_path, monkeypatch)
+    source = next((tmp_path / "cache/sha256").glob("*/*"))
+    stem = tmp_path / "silent.wav"
+    sf.write(stem, np.zeros(44100 * 16), 44100, subtype="PCM_16")
+    digest = sha256(stem.read_bytes()).hexdigest()
+    members = pilot._members(2)
+    view = pilot.HTDEMUCS_INPUT_VIEW_ID
+    manifest = pilot._header(view, "a" * 64, members)
+    manifest["rows"] = [
+        dict(
+            m,
+            input_manifest=dict(
+                schema="crux.input-view-manifest/v1",
+                source_audio_id=f"{m['simfile_id']}/bgm.wav",
+                source_audio_sha256=source.name,
+                source_path=source.relative_to(options["cache_dir"]).as_posix(),
+                input_audio_path=stem.name,
+                input_audio_sha256=digest if m["rank"] == 1 else "0" * 64,
+                input_view_id=view,
+            ),
+        )
+        for m in members
+    ]
+    path = tmp_path / "prepared.json"
+    path.write_text(json.dumps(manifest))
+    output = tmp_path / "stems"
+    audit.run_audit(**options, stem_manifest=path, output_root=output)
+    private = output / "private"
+    silent, corrupt = json.loads((private / "audit.json").read_bytes())["rows"]
+    assert silent["stem_sha256"] == digest and silent["unavailable"] == []
+    assert (private / "101-stem.wav").read_bytes() == stem.read_bytes()
+    assert corrupt["unavailable"] == ["stem_missing_or_unverified"]
+    assert not (private / "100-stem.wav").exists()
+    assert silent["timing"] == corrupt["timing"]
+    assert silent["timing"]["state"] == "offset"
+    assert silent["proposals"] == corrupt["proposals"]
