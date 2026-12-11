@@ -77,3 +77,7 @@ This is a FastAPI service for drum audio transcription to MIDI using TensorFlow 
 - Coverage runs automatically for `src` and `crux_client`.
 - Mock heavy model calls or set `PRELOAD_MODEL=0` (already the default) to keep tests fast.
 - Test files follow `test_<feature>.py` naming and live in `tests/`.
+
+## Experiment evidence
+
+Store durable archives for Crux experiments in the designated Google Drive folder. Record the archive link and SHA-256 in the experiment findings. [Crux experiment archive folder](https://drive.google.com/drive/folders/1iA--eTL6Z0J5jE_juPkGAkXkMjic9f4U) · [Publication and recovery runbook](docs/benchmark/hub-experiment.md)
