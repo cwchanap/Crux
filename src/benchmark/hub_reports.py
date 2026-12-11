@@ -379,9 +379,16 @@ def verify_report(receipt: HubReportReceipt, *, output_dir: Path | None = None) 
         api, _ = _hub()
         bundle = _verify_report(api, receipt, manifest)
         if output_dir is not None:
-            for name, content in bundle.files.items():
+            files = {**bundle.files, MANIFEST_NAME: manifest}
+            for name, content in files.items():
+                try:
+                    with open_regular_file_no_follow(output_dir / name) as existing:
+                        if existing.read(len(content) + 1) != content:
+                            raise HubReportError(f"{name} already exists with different bytes")
+                except FileNotFoundError:
+                    continue
+            for name, content in files.items():
                 publish_immutable_file(output_dir / name, content)
-            publish_immutable_file(output_dir / MANIFEST_NAME, manifest)
         return bundle
     except HTTPError as error:
         raise _remote_error(error) from None
@@ -409,6 +416,8 @@ def _existing_receipt(
         _verify_report(api, receipt, bundle.manifest_bytes)
     except HubReportError as error:
         raise HubReportConflict("report identity already exists with different evidence") from error
+    except OSError as error:
+        raise HubReportError("could not download the existing report for verification") from error
     return receipt
 
 
@@ -416,8 +425,8 @@ def publish_report(bundle: ReportBundle, *, repo_id: str) -> HubReportReceipt:
     """Commit a validated bundle once and verify its immutable revision before returning."""
     _check_repo_id(repo_id)
     bundle = _build_bundle(bundle.kind, bundle.scope, bundle.provenance, bundle.files)
-    api, add_file = _hub()
     try:
+        api, add_file = _hub()
         for _ in range(_MAX_ATTEMPTS):
             head = _private_revision(api, repo_id, _REVISION)
             existing = _existing_receipt(api, repo_id, head, bundle)
@@ -441,10 +450,15 @@ def publish_report(bundle: ReportBundle, *, repo_id: str) -> HubReportReceipt:
                     continue
                 raise
             receipt = _receipt(repo_id, _check_commit_sha(commit.oid), bundle)
-            _verify_report(api, receipt, bundle.manifest_bytes)
+            try:
+                _verify_report(api, receipt, bundle.manifest_bytes)
+            except OSError as error:
+                raise HubReportError(
+                    "could not download the published report for verification"
+                ) from error
             return receipt
     except HTTPError as error:
         raise _remote_error(error) from None
     except OSError as error:
-        raise HubReportError("could not download the published report for verification") from error
+        raise HubReportError("could not complete Hugging Face report publication") from error
     raise HubReportError("Hub main kept changing during publication. Retry the same report.")
