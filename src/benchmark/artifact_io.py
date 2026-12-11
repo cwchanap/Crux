@@ -96,7 +96,10 @@ def _read_regular_file_descriptor(descriptor: int) -> bytes:
 def _read_regular_file_at(directory_fd: int, name: str) -> bytes:
     descriptor = os.open(
         name,
-        os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0),
         dir_fd=directory_fd,
     )
     try:

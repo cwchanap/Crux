@@ -507,11 +507,13 @@ def _write_csv(path: Path, fieldnames: tuple[str, ...], rows: list[dict[str, str
         writer.writerows(rows)
 
 
-def _markdown_value(value: float | None) -> str:
+def _markdown_value(value: float | Decimal | None) -> str:
+    if isinstance(value, Decimal):
+        return canonical_json_bytes(value).decode("ascii")
     return _csv_decimal(value) or "N/A"
 
 
-def _markdown_summary(result: CohortScoreResult) -> str:
+def _markdown_summary(result: CohortScoreResult | PublishedCohortReports) -> str:
     identity = result.identity
     population = result.population
     lines = [
@@ -607,24 +609,32 @@ def _markdown_summary(result: CohortScoreResult) -> str:
         )
 
     lines.extend(["", "## Song Extremes", "", "### Lowest raw-50ms F1", ""])
-    raw_50 = [
-        row
-        for row in result.song_scores
-        if row.tolerance_ms == 50 and row.mode == "raw" and row.summary.f1 is not None
-    ]
-    raw_50.sort(key=lambda row: (row.summary.f1, row.simfile_id))
+    if isinstance(result, PublishedCohortReports):
+        # Use the pre-rounding score to reproduce the producer's ordering of ties.
+        raw_scores = (
+            (ScoreSummary(row.tp, row.fp, row.fn).f1, row.simfile_id)
+            for row in result.songs
+            if row.tolerance_ms == 50 and row.mode == "raw"
+        )
+    else:
+        raw_scores = (
+            (row.summary.f1, row.simfile_id)
+            for row in result.song_scores
+            if row.tolerance_ms == 50 and row.mode == "raw"
+        )
+    raw_50 = sorted((f1, simfile_id) for f1, simfile_id in raw_scores if f1 is not None)
     if not raw_50:
         lines.append("No successful songs.")
     else:
-        for row in raw_50[:5]:
-            lines.append(f"- `{row.simfile_id}`: F1={_markdown_value(row.summary.f1)}")
+        for f1, simfile_id in raw_50[:5]:
+            lines.append(f"- `{simfile_id}`: F1={_markdown_value(f1)}")
 
     lines.extend(["", "### Highest raw-50ms F1", ""])
     if not raw_50:
         lines.append("No successful songs.")
     else:
-        for row in reversed(raw_50[-5:]):
-            lines.append(f"- `{row.simfile_id}`: F1={_markdown_value(row.summary.f1)}")
+        for f1, simfile_id in reversed(raw_50[-5:]):
+            lines.append(f"- `{simfile_id}`: F1={_markdown_value(f1)}")
     return "\n".join(lines) + "\n"
 
 
@@ -769,7 +779,7 @@ def _read_report_json(path: Path) -> Mapping[str, object]:
     return value
 
 
-def _read_summary_markdown(report_dir: Path) -> None:
+def _read_summary_markdown(report_dir: Path) -> str:
     path = report_dir / "summary.md"
     try:
         content = read_regular_file_no_follow(path).decode("utf-8")
@@ -777,6 +787,7 @@ def _read_summary_markdown(report_dir: Path) -> None:
         _report_error(f"cannot read report {path.name}: {error}")
     if not content.strip():
         _report_error(f"{path.name} must not be empty")
+    return content
 
 
 def _read_report_csv(path: Path, fields: tuple[str, ...]) -> list[dict[str, str]]:
@@ -1038,11 +1049,14 @@ def _parse_aggregates(value: object) -> tuple[PublishedAggregate, ...]:
         class_names = [row.common_class for row in parsed_classes]
         if len(set(class_names)) != len(class_names):
             _report_error(f"{context}.per_class contains duplicate common_class")
+        event_micro = _parse_json_metric(payload["event_micro"], f"{context}.event_micro")
+        if event_micro.f1 != song_f1_from_counts(event_micro.tp, event_micro.fp, event_micro.fn):
+            _report_error(f"{context}.event_micro.f1 does not match its event counts")
         aggregates.append(
             PublishedAggregate(
                 tolerance_ms=tolerance_ms,
                 mode=mode,  # type: ignore[arg-type]
-                event_micro=_parse_json_metric(payload["event_micro"], f"{context}.event_micro"),
+                event_micro=event_micro,
                 song_macro_f1=_bounded_metric(payload["song_macro_f1"], f"{context}.song_macro_f1"),
                 class_macro_f1=_bounded_metric(
                     payload["class_macro_f1"], f"{context}.class_macro_f1"
@@ -1269,11 +1283,15 @@ def read_cohort_report_identity(report_dir: Path) -> CohortIdentity:
     return _cohort_identity_from_summary(summary["identity"])
 
 
-def load_published_cohort_reports(report_dir: Path) -> PublishedCohortReports:
+def load_published_cohort_reports(
+    report_dir: Path, *, verify_markdown: bool = False
+) -> PublishedCohortReports:
     """Read one published report set, trusting its own summary identity."""
     identity = read_cohort_report_identity(report_dir)
     reports = read_cohort_reports(report_dir, expected_identity=identity)
-    _read_summary_markdown(report_dir)
+    markdown = _read_summary_markdown(report_dir)
+    if verify_markdown and markdown.splitlines() != _markdown_summary(reports).splitlines():
+        _report_error("summary.md does not match the canonical cohort report")
     return reports
 
 

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 from dataclasses import asdict
 from html import escape
 from pathlib import Path
@@ -28,17 +27,24 @@ def _require(condition: bool, message: str) -> None:
 
 
 def _provenance(path: Path | None) -> dict[str, str] | None:
-    return json.loads(path.read_bytes()) if path is not None else None
+    return strict_json_loads(path.read_bytes()) if path is not None else None
 
 
 def _cohort_row(bundle: ReportBundle) -> tuple[dict, str, str]:
     summary = strict_json_loads(bundle.files["summary.json"])
     raw = next(
-        row["event_micro"]["f1"]
-        for row in summary["aggregates"]
-        if (row["mode"], row["tolerance_ms"]) == ("raw", 50)
+        (
+            row["event_micro"]["f1"]
+            for row in summary["aggregates"]
+            if (row["mode"], row["tolerance_ms"]) == ("raw", 50)
+        ),
+        None,
     )
-    return summary["population"], str(summary["identity"]["cohort_id"]), str(raw)
+    return (
+        summary["population"],
+        str(summary["identity"]["cohort_id"]),
+        ("N/A" if raw is None else str(raw)),
+    )
 
 
 def _meter(value: object) -> str:

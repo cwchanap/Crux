@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import subprocess
 import sys
 from dataclasses import asdict, replace
@@ -15,6 +16,7 @@ import pytest
 from click.testing import CliRunner
 
 from experiments.hpa1061.report_fixture import write_synthetic_report
+from experiments.hpa1061.report_trial import _cohort_row, _provenance
 from src.benchmark import hub_reports
 from src.benchmark.backend_identity import canonical_json_bytes, sha256_hex, strict_json_loads
 from src.benchmark.hub_reports import (
@@ -262,7 +264,11 @@ def test_publish_revalidates_bundle_files_and_enforces_size_limits(hub, report, 
 def test_tampered_receipts_are_rejected_before_remote_reads(hub, report, monkeypatch):
     bundle = build_report_bundle(report, kind="cohort", scope="broad")
     receipt = publish_report(bundle, repo_id=_REPO)
-    hub.downloads.clear()
+
+    def reject_remote_setup():
+        pytest.fail("invalid receipt initialized the Hub client")
+
+    monkeypatch.setattr(hub_reports, "_hub", reject_remote_setup)
     wrong_size = {
         **receipt.files,
         "summary.json": {**receipt.files["summary.json"], "size_bytes": True},
@@ -278,7 +284,65 @@ def test_tampered_receipts_are_rejected_before_remote_reads(hub, report, monkeyp
     monkeypatch.setattr(hub_reports, "_MAX_BUNDLE_BYTES", 1)
     with pytest.raises(HubReportError, match="receipt bundle exceeds the size limit"):
         verify_report(receipt)
-    assert hub.downloads == []
+
+
+def test_cohort_publication_rejects_markdown_from_another_cohort(report, tmp_path):
+    other = tmp_path / "other"
+    write_synthetic_report(other, cohort_id="other-cohort")
+    (report / "summary.md").write_bytes((other / "summary.md").read_bytes())
+
+    with pytest.raises(HubReportError, match=r"summary.md does not match"):
+        build_report_bundle(report, kind="cohort", scope="broad")
+
+
+def test_manifest_size_limit_applies_before_publication_and_remote_read(report, hub, monkeypatch):
+    bundle = build_report_bundle(report, kind="cohort", scope="broad")
+    receipt = publish_report(bundle, repo_id=_REPO)
+    large_identity = {**bundle.identity, "reference_timing_version": "x" * 100_000}
+    monkeypatch.setattr(hub_reports, "_report_identity", lambda *_: large_identity)
+    monkeypatch.setattr(hub_reports, "_MAX_FILE_BYTES", max(map(len, bundle.files.values())))
+
+    with pytest.raises(HubReportError, match="manifest exceeds"):
+        publish_report(bundle, repo_id=_REPO)
+    with pytest.raises(HubReportError, match="manifest exceeds"):
+        verify_report(replace(receipt, identity=large_identity))
+    assert len(hub.added) == 1
+
+
+def test_report_trial_rejects_ambiguous_provenance_and_handles_missing_tolerance(report, tmp_path):
+    provenance = tmp_path / "provenance.json"
+    provenance.write_text('{"run_id":"first","run_id":"second"}')
+    with pytest.raises(ValueError, match="duplicate"):
+        _provenance(provenance)
+
+    bundle = build_report_bundle(report, kind="cohort", scope="broad")
+    summary = strict_json_loads(bundle.files["summary.json"])
+    summary["aggregates"] = [row for row in summary["aggregates"] if row["tolerance_ms"] != 50]
+    report_without_raw_50 = replace(
+        bundle, files={**bundle.files, "summary.json": canonical_json_bytes(summary)}
+    )
+    assert _cohort_row(report_without_raw_50)[2] == "N/A"
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="requires named pipes")
+def test_immutable_publication_rejects_existing_fifo_without_waiting(tmp_path):
+    fifo = tmp_path / "summary.md"
+    os.mkfifo(fifo)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; from pathlib import Path; "
+            "from src.benchmark.artifact_io import publish_immutable_file; "
+            "publish_immutable_file(Path(sys.argv[1]), b'expected')",
+            str(fifo),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+    assert result.returncode != 0 and "ArtifactPublicationError" in result.stderr
 
 
 def test_readback_checks_pinned_metadata_manifest_and_identity(hub, report, monkeypatch):
@@ -475,6 +539,10 @@ def test_pinned_sdk_http_publication_and_reuse(report, monkeypatch):
     from huggingface_hub.utils._http import default_client_factory
 
     assert sdk.__version__ == "1.27.0"
+    with monkeypatch.context() as patch:
+        patch.setattr(sdk, "get_token", lambda: None)
+        with pytest.raises(HubReportError, match="configure a Hugging Face credential"):
+            hub_reports._hub()
     monkeypatch.setenv("HF_TOKEN", "hf_test_only")
     monkeypatch.setenv("HF_ENDPOINT", "https://wrong.invalid")
     bundle = build_report_bundle(report, kind="synthetic", scope="pilot")
