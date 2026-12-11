@@ -112,6 +112,8 @@ The Hub storage documentation lists 100 GB of private storage for a free user or
 
 ## DagsHub recovery
 
+Store durable archives from this and future Crux experiments in the designated Google Drive folder. Record each archive's link and SHA-256 in the experiment findings. [Crux experiment archive folder](https://drive.google.com/drive/folders/1iA--eTL6Z0J5jE_juPkGAkXkMjic9f4U)
+
 Authenticated DagsHub access returned one Crux experiment, `crux-benchmark`, with 10 finished runs and 108 allowlisted artifacts available through direct download. The default DagsHub S3 bucket listed zero entries. The historical benchmark used private R2 for corpus data, with reports retained separately. The export includes source run and experiment IDs, timestamps, parameters and tags, raw run metadata, available metric histories, and allowlisted report artifacts. It records artifact outcomes per run and metric-history coverage and gaps. The authenticated endpoints responded during the trial. No official shutdown date was confirmed. [DagsHub experiment](https://dagshub.com/cwchanap/Crux.mlflow) · [Benchmark inputs and backups](stem-pilot-colab.md#evidence-and-access)
 
 Collection uses the original DagsHub MLflow tracking credentials. Metric history collection can resume from its JSONL checkpoint. Restore verifies SHA-256 for every archived file before writing the complete archive or a named run to a new directory. Obtain the ZIP from private evidence storage and verify its outer SHA-256 against the recorded export before restoring.
