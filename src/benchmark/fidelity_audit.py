@@ -11,7 +11,7 @@ import soundfile as sf
 
 from src.benchmark import stem_pilot_inputs as pilot
 from src.benchmark.artifact_io import read_regular_file_no_follow
-from src.benchmark.backend_identity import sha256_hex, strict_json_loads
+from src.benchmark.backend_identity import canonical_json_bytes, sha256_hex
 from src.benchmark.chart_fidelity import inspect_source
 from src.benchmark.corpus_cache import resolve_source_audio
 from src.benchmark.input_view import (
@@ -19,6 +19,7 @@ from src.benchmark.input_view import (
     materialize_full_mix_audio,
     read_input_view_artifact,
 )
+from src.benchmark.muscriptor_comparison import parse_run_snapshot
 from src.benchmark.prediction_artifact import (
     prediction_artifact_matches_run_row,
     read_prediction_artifact,
@@ -83,29 +84,32 @@ def _freeze(scope, reference_manifest, timing_manifest):
     return rows, selected, mappings
 
 
-def _load_snapshot(path):
+def _load_snapshot(path, stems=None):
     body = read_regular_file_no_follow(path)
-    snapshot = strict_json_loads(body)
+    snapshot, identity = parse_run_snapshot(body)
+    descriptor = snapshot.get("backend_descriptor_sha256")
     if (
-        not isinstance(snapshot, dict)
-        or snapshot.get("reference_manifest_sha256") != pilot.REFERENCE_MANIFEST_SHA256
-        or snapshot.get("reference_timing_manifest_sha256") != pilot.TIMING_MANIFEST_SHA256
-        or not isinstance(snapshot.get("items"), list)
+        identity.reference_manifest_sha256 != pilot.REFERENCE_MANIFEST_SHA256
+        or identity.reference_timing_manifest_sha256 != pilot.TIMING_MANIFEST_SHA256
+        or sha256_hex(canonical_json_bytes(snapshot["backend_descriptor"])) != descriptor
     ):
         raise ValueError("prediction snapshot lineage mismatch")
-    items = {}
-    for item in snapshot["items"]:
-        if (
-            not isinstance(item, dict)
-            or type(item.get("simfile_id")) is not int
-            or item["simfile_id"] in items
-        ):
-            raise ValueError("invalid prediction membership")
-        items[item["simfile_id"]] = dict(
+    if identity.input_view_id != FULL_MIX_INPUT_VIEW_ID and (
+        stems is None
+        or identity.input_view_id != stems.input_view_id
+        or snapshot.get("prepared_input_manifest_sha256") != stems.sha256
+        or identity.inference_config.get("separator_lock_sha256") != stems.separator_lock_sha256
+    ):
+        raise ValueError("prediction snapshot does not match prepared stem inputs")
+    items = {
+        item["simfile_id"]: dict(
             item,
-            snapshot_descriptor=snapshot.get("backend_descriptor_sha256"),
-            snapshot_view=snapshot.get("input_view_id"),
+            snapshot_descriptor=descriptor,
+            snapshot_view=identity.input_view_id,
+            snapshot_map=identity.prediction_map_version,
         )
+        for item in snapshot["items"]
+    }
     return sha256_hex(body), items
 
 
@@ -120,6 +124,9 @@ def _overlay(item, root, views):
             artifact, item, expected_input_view_id=item.get("snapshot_view")
         )
         or artifact.prediction.descriptor.sha256 != item.get("snapshot_descriptor")
+        or any(e.prediction_map_version != item["snapshot_map"] for e in artifact.prediction.events)
+        or item.get("source_audio_content_hash") != audio.source_audio_sha256
+        or item.get("source_audio_key") != audio.source_audio_id
         or item.get("execution_disposition") not in ("inferred", "resumed")
         or not any(replace(audio, path=view.path) == view for view in views)
     ):
@@ -149,8 +156,8 @@ def _inspect(row, source_row, mapping, cache_dir, private, stems, items, predict
     except (OSError, ValueError, RuntimeError):
         row["unavailable"].append("source_missing_or_unverified")
         return
+    row["duration_ms"] = round(source.duration_sec * 1000)
     if mapping is None:
-        row["duration_ms"] = round(source.duration_sec * 1000)
         return
     try:
         mix = materialize_full_mix_audio(
@@ -164,7 +171,12 @@ def _inspect(row, source_row, mapping, cache_dir, private, stems, items, predict
     except (RuntimeError, ValueError):
         row["unavailable"].append("source_decode_failed")
         return
-    row.update(inspect_source(samples, rate, events), mix_sha256=mix.input_audio_sha256)
+    try:
+        findings = inspect_source(samples, rate, events)
+    except ValueError:
+        row["unavailable"].append("source_analysis_failed")
+        return
+    row.update(findings, mix_sha256=mix.input_audio_sha256)
     views = [mix]
     if stems:
         prepared = next((r for r in stems.rows if r.simfile_id == sid), None)
@@ -185,7 +197,13 @@ def _inspect(row, source_row, mapping, cache_dir, private, stems, items, predict
             row["unavailable"].append("stem_missing_or_unverified")
     if items is not None:
         try:
-            row["prediction"] = _overlay(items.get(sid, {}), prediction_root, views)
+            item = items.get(sid, {})
+            if (
+                item.get("selected_chart_content_hash") != row["chart_sha256"]
+                or item.get("selected_chart_key") != source_row["selected_chart_key"]
+            ):
+                raise ValueError("prediction chart identity mismatch")
+            row["prediction"] = _overlay(item, prediction_root, views)
         except (ValueError, OSError):
             row["unavailable"].append("prediction_missing_or_unverified")
 
@@ -205,7 +223,15 @@ def coverage(rows):
         stats["unknown_duration"] += int("duration_ms" not in row)
         stats["events"] += events
 
+    comparison = {
+        name: dict(windows=0, duration_ms=0, attacks=0) for name in ("compared", "skipped")
+    }
     for row in rows:
+        for window in row.get("timing", {}).get("windows", []):
+            counts = comparison["compared" if window["compare_hits"] else "skipped"]
+            counts["windows"] += 1
+            counts["duration_ms"] += window["end_ms"] - window["start_ms"]
+            counts["attacks"] += window["hits"]
         tally(row, "disposition", row["disposition"])
         tally(row, "density", row["density_band"])
         tally(row, "timing", row.get("timing", {}).get("state", "unavailable"))
@@ -224,6 +250,7 @@ def coverage(rows):
         measured=sum("timing" in r for r in rows),
         listening_review="pending",
         coverage=groups,
+        hit_comparison=comparison,
     )
 
 
@@ -241,10 +268,26 @@ def run_audit(
     rows, refs, mappings = _freeze(scope, reference_manifest, timing_manifest)
     if bool(prediction_snapshot) != bool(prediction_root):
         raise ValueError("supply both prediction snapshot and prediction root")
-    stems = pilot.load_prepared_input_manifest(stem_manifest) if stem_manifest else None
-    if stems and stems.input_view_id == FULL_MIX_INPUT_VIEW_ID:
-        raise ValueError("expected a prepared drum stem")
-    digest, items = _load_snapshot(prediction_snapshot) if prediction_snapshot else (None, None)
+    # Optional evidence can fail independently of the source-only audit. Never use
+    # partial overlays from an invalid envelope or a different prepared view.
+    stems = None
+    if stem_manifest:
+        try:
+            prepared = pilot.load_prepared_input_manifest(stem_manifest)
+            if prepared.input_view_id != FULL_MIX_INPUT_VIEW_ID:
+                stems = prepared
+        except (OSError, ValueError):
+            stems = None
+        if stems is None:
+            for row in rows:
+                row["unavailable"].append("stem_missing_or_unverified")
+    digest, items = None, None
+    if prediction_snapshot:
+        try:
+            digest, items = _load_snapshot(prediction_snapshot, stems)
+        except (OSError, ValueError):
+            for row in rows:
+                row["unavailable"].append("prediction_missing_or_unverified")
     output_root.mkdir(parents=True, exist_ok=False, mode=0o700)
     private = output_root / "private"
     private.mkdir(mode=0o700)

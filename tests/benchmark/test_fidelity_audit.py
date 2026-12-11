@@ -10,9 +10,10 @@ from click.testing import CliRunner
 
 from src.benchmark import fidelity_audit as audit
 from src.benchmark import stem_pilot_inputs as pilot
-from src.benchmark.chart_fidelity import inspect_source
+from src.benchmark.chart_fidelity import _hit_proposals, inspect_source
 from src.benchmark.input_view import FULL_MIX_INPUT_VIEW_ID, load_materialized_audio
 from src.benchmark.models import BenchmarkEvent
+from src.benchmark.oaf_corpus_run import inference_config_sha256, render_oaf_corpus_run
 from src.benchmark.prediction_artifact import render_prediction_artifact
 from src.cli.benchmark import benchmark
 from tests.benchmark.reviewed_subset_fixtures import (
@@ -159,7 +160,7 @@ def test_cli_reproducible_private_bundle(tmp_path, monkeypatch):
             reference_timing_manifest_sha256=pilot.TIMING_MANIFEST_SHA256,
         )
         path = tmp_path / f"run-{score}.json"
-        path.write_text(json.dumps(snapshot))
+        path.write_bytes(render_oaf_corpus_run(snapshot))
         dest = tmp_path / str(score)
         audit.run_audit(
             **options, output_root=dest, prediction_snapshot=path, prediction_root=tmp_path
@@ -240,3 +241,142 @@ def test_silent_and_corrupt_stems_cannot_change_source_findings(tmp_path, monkey
     assert silent["timing"] == corrupt["timing"]
     assert silent["timing"]["state"] == "offset"
     assert silent["proposals"] == corrupt["proposals"]
+
+
+def test_unverified_and_off_recording_attacks_are_not_hit_disagreements():
+    # Three strong windows must not turn the silent second window into eight errors.
+    row = inspect([t for t in CHART if not 4000 <= t < 8000], [-10, *CHART, 17000])
+    assert row["timing"]["state"] == "consistent"
+    assert row["timing"]["windows"][1]["disposition"] == "unverified"
+    assert row["proposals"] == [{"reason": "chart_outside_recording", "chart_ms": [-10, 17000]}]
+    assert row["disposition"] == "questionable"
+
+
+def test_ambiguous_window_does_not_drive_arrangement_review():
+    periodic = list(range(4200, 7900, 200))
+    stable = [t for t in CHART if not 4000 <= t < 8000]
+    row = inspect(stable + periodic, sorted(stable + periodic[::2]))
+    assert row["timing"]["state"] == "consistent"
+    assert row["timing"]["windows"][1]["state"] == "ambiguous"
+    assert not row["proposals"]
+
+
+def test_only_sufficiently_supported_windows_produce_hit_proposals():
+    # The attack at 3.950 s lands in the next audio window after applying the lag.
+    chart = sorted([*CHART, 3950])
+    row = inspect([t + 120 for t in chart if t != 3950 and not 4000 <= t < 8000] + [4500], chart)
+    assert row["timing"]["state"] == "offset"
+    reasons = {p["reason"]: p for p in row["proposals"]}
+    assert reasons["suspected_extra_hits"]["chart_ms"] == [3950]
+    assert "suspected_missing_hits" not in reasons
+    assert "check_gameplay_arrangement" not in reasons
+
+
+def test_invalid_optional_inputs_leave_source_audit_intact(tmp_path, monkeypatch):
+    options = fixture_inputs(tmp_path, monkeypatch)
+    output = tmp_path / "no-overlays"
+    bad = tmp_path / "invalid.json"
+    bad.write_text("{}")
+    summary = audit.run_audit(
+        **options,
+        output_root=output,
+        stem_manifest=tmp_path / "absent.json",
+        prediction_snapshot=bad,
+        prediction_root=tmp_path,
+    )
+    assert summary["measured"] == 2
+    assert summary["coverage"]["unavailable"]["stem_missing_or_unverified"]["songs"] == 2
+    assert summary["coverage"]["unavailable"]["prediction_missing_or_unverified"]["songs"] == 2
+    assert (output / "private/index.html").exists()
+
+
+def test_malformed_run_and_conflicting_map_rejected(tmp_path, monkeypatch):
+    fixture = build_reviewed_subset_oaf_fixture(tmp_path, eligible_count=2)
+    monkeypatch.setattr(pilot, "REFERENCE_MANIFEST_SHA256", fixture.reference_manifest_path.stem)
+    monkeypatch.setattr(pilot, "TIMING_MANIFEST_SHA256", fixture.timing_manifest_path.stem)
+    original = json.loads(fixture.run_path.read_bytes())
+    for change in (
+        dict(schema="unexpected"),
+        dict(success_count=99),
+        dict(prediction_map_version="other"),
+    ):
+        altered = tmp_path / "altered.json"
+        altered.write_bytes(pilot.canonical_json_bytes(dict(original, **change)))
+        with pytest.raises(ValueError):
+            audit._load_snapshot(altered)
+
+
+def test_source_analysis_failure_preserves_remaining_rows(tmp_path, monkeypatch):
+    options = fixture_inputs(tmp_path, monkeypatch)
+
+    def analyze(samples, rate, events):
+        if events[0].chart_id == "101":
+            raise ValueError("invalid waveform")
+        return inspect_source(samples, rate, events)
+
+    monkeypatch.setattr(audit, "inspect_source", analyze)
+    output = tmp_path / "partial"
+    summary = audit.run_audit(**options, output_root=output)
+    assert summary["measured"] == 1
+    assert summary["coverage"]["disposition"]["missing_input"]["duration_ms"] == 16000
+    assert summary["coverage"]["unavailable"]["source_analysis_failed"]["songs"] == 1
+    assert (output / "private/100.wav").exists()
+
+
+def test_inclusive_matching_tolerance_is_independent_of_timestamp():
+    timing = dict(median_offset_ms=0, windows=[dict(start_ms=0, end_ms=3000, compare_hits=True)])
+    times = [100, 500, 1000, 1500, 2000]
+    for shift in (-50, 50):
+        assert not list(_hit_proposals(times, [t + shift for t in times], timing, 3000))
+    assert list(_hit_proposals(times, [t + 51 for t in times], timing, 3000))
+
+
+def test_jitter_across_unverified_window_edge_is_not_an_omission():
+    timing = dict(median_offset_ms=100, windows=[dict(start_ms=0, end_ms=4000, compare_hits=True)])
+    assert not list(_hit_proposals([3990], [4105], timing, 8000))
+    assert not list(_hit_proposals([4005], [4090], timing, 8000))
+
+
+def test_coverage_separates_skipped_ranges_from_analyzed_recordings():
+    row = inspect([t for t in CHART if not 4000 <= t < 8000])
+    summary = audit.coverage([dict(row, density_band="low", unavailable=[])])
+    assert summary["hit_comparison"] == {
+        "compared": {"windows": 3, "duration_ms": 12000, "attacks": 24},
+        "skipped": {"windows": 1, "duration_ms": 4000, "attacks": 8},
+    }
+
+
+def test_derived_prediction_requires_same_prepared_manifest_and_separator(tmp_path, monkeypatch):
+    fixture = build_reviewed_subset_oaf_fixture(tmp_path, eligible_count=2)
+    monkeypatch.setattr(pilot, "REFERENCE_MANIFEST_SHA256", fixture.reference_manifest_path.stem)
+    monkeypatch.setattr(pilot, "TIMING_MANIFEST_SHA256", fixture.timing_manifest_path.stem)
+    snapshot = json.loads(fixture.run_path.read_bytes())
+    view = pilot.HTDEMUCS_INPUT_VIEW_ID
+    config = snapshot["inference_config"]
+    config.update(input_view_id=view, separator_lock_sha256="1" * 64)
+    snapshot.update(
+        input_view_id=view,
+        include_simfile_ids=[100, 101],
+        inference_config_sha256=inference_config_sha256(config),
+        prepared_input_manifest_sha256="2" * 64,
+    )
+    path = tmp_path / "derived.json"
+    path.write_bytes(render_oaf_corpus_run(snapshot))
+    stems = pilot.PreparedInputManifest(
+        path,
+        "2" * 64,
+        pilot.SCOPE_SHA256,
+        pilot.REFERENCE_MANIFEST_SHA256,
+        pilot.TIMING_MANIFEST_SHA256,
+        view,
+        "1" * 64,
+        (),
+    )
+    assert len(audit._load_snapshot(path, stems)[1]) == 2
+    for other in (
+        None,
+        replace(stems, sha256="3" * 64),
+        replace(stems, separator_lock_sha256="4" * 64),
+    ):
+        with pytest.raises(ValueError, match="prepared stem"):
+            audit._load_snapshot(path, other)
