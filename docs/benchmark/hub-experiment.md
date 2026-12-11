@@ -129,4 +129,6 @@ uv run --no-sync python -m scripts.archive_dagshub_evidence restore \
 
 ## Acceptance status
 
-Authenticated Cloud execution verified both private Hub repositories, immutable report and dataset readback, exact replay, conflict rejection, and the local Trackio behaviors above. Cloud Chrome received a 404 with a sign-in link when opening the private Hub revision. The generated report's two cohort rows and seven paired rows matched the canonical downloads. Browser screenshots verified the same counts and F1 values in the rendered GitHub findings. Managed Colab repetition is pending authorization.
+Authenticated Cloud execution verified both private Hub repositories, immutable report and dataset readback, exact replay, and conflict rejection. Cloud Chrome received a 404 with a sign-in link when opening the private Hub revision. The generated report's two cohort rows and seven paired rows matched the canonical downloads. Browser screenshots verified the same counts and F1 values in the rendered GitHub findings.
+
+A managed Colab CPU run installed the pinned Hub client, verified both fixture versions with the existing WAV and DTX decoders, and reproduced the Trackio findings in a fresh process from the exact staged report bytes. Google confirmed that the runtime was released. The API-managed kernel timed out reading Colab Secrets without a notebook frontend. Private Hub downloads from Colab require a Hugging Face credential authorized inside the runtime. Managed result receipt SHA-256 `c180ddcaab33fcf475e1b9f0f28a5b953f5a6e25a6b0594da1843c13f9288963`.
