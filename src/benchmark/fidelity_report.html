@@ -1,0 +1,341 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width" />
+  <title>Crux · Chart fidelity</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      background: #101821;
+      color: #e4edf3;
+      margin: 0;
+      font: 15px/1.5 system-ui;
+    }
+    main {
+      max-width: 1100px;
+      margin: auto;
+      padding: 3vw;
+    }
+    header,
+    .line {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    h1 {
+      font-size: 32px;
+      letter-spacing: -1px;
+      margin: 0;
+    }
+    h2 {
+      font-size: 18px;
+      margin: 0;
+    }
+    header {
+      border-bottom: 1px solid #394757;
+      padding-bottom: 18px;
+    }
+    small,
+    summary {
+      color: #88e6cd;
+      letter-spacing: 1px;
+      font-weight: 600;
+    }
+    p {
+      color: #afc1d3;
+    }
+    select,
+    button {
+      font: inherit;
+      color: inherit;
+      background: #203041;
+      padding: 8px;
+      border: 1px solid #506075;
+      border-radius: 5px;
+      cursor: pointer;
+      max-width: 100%;
+    }
+    section {
+      margin: 20px 0;
+    }
+    strong {
+      color: #ffc482;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 206px;
+      background: #09121b;
+      cursor: crosshair;
+      margin-top: 12px;
+    }
+    audio {
+      display: block;
+      width: 100%;
+      height: 38px;
+      margin-top: 6px;
+    }
+    label {
+      flex: 1;
+      min-width: min(100%, 280px);
+    }
+    table {
+      border-collapse: collapse;
+      width: 100%;
+      text-align: left;
+      font-variant-numeric: tabular-nums;
+    }
+    td,
+    th {
+      padding: 8px;
+      border-bottom: 1px solid #2a3949;
+    }
+    th {
+      color: #91a7bb;
+    }
+    summary {
+      cursor: pointer;
+    }
+    details {
+      overflow: auto;
+      margin-bottom: 12px;
+    }
+    #stats {
+      font-size: 17px;
+    }
+    #events {
+      max-height: 250px;
+      overflow: auto;
+      white-space: pre-wrap;
+    }
+    #range {
+      font-family: monospace;
+    }
+    a {
+      color: #88e6cd;
+    }
+  </style>
+  <main>
+    <header>
+      <div>
+        <small>CRUX &nbsp; / &nbsp; PRIVATE AUDIO REVIEW</small>
+        <h1>Chart fidelity</h1>
+      </div>
+      <div id="stats"></div>
+    </header>
+    <p>
+      Listening review pending. Timing evidence alone cannot establish chart completeness or
+      instrument identity.
+    </p>
+    <section class="line">
+      <select id="song" aria-label="Candidate"></select
+      ><strong id="state"></strong>
+    </section>
+    <p id="reasons"></p>
+    <div id="panel">
+      <div class="line">
+        <h2 id="range"></h2>
+        <select id="window" aria-label="Time window"></select>
+      </div>
+      <canvas
+        id="plot"
+        width="1800"
+        height="412"
+        aria-label="Waveform and events. Click to seek."
+      ></canvas>
+      <div class="line">
+        <p>
+          <span style="color: #99aec4">Waveform</span> ·
+          <span style="color: #ffc482">Audio onsets</span> ·
+          <span style="color: #74e7cb">Chart</span> ·
+          <span style="color: #c7a1ff" id="predLabel">No saved predictions</span>
+        </p>
+        <button id="replay">Play window</button>
+      </div>
+      <div class="line">
+        <label>Original mix<audio id="mix" controls preload="metadata"></audio></label>
+        <label id="stemLabel">Drum stem<audio id="stem" controls preload="metadata"></audio></label>
+      </div>
+      <p id="residual"></p>
+      <details>
+        <summary>Event times and instruments</summary>
+        <pre id="events"></pre>
+      </details>
+    </div>
+    <details open>
+      <summary>Coverage across candidates</summary>
+      <table>
+        <thead>
+          <tr>
+            <th>Group</th>
+            <th>Label</th>
+            <th>Songs</th>
+            <th>Known seconds</th>
+            <th>Hits</th>
+          </tr>
+        </thead>
+        <tbody id="coverage"></tbody>
+      </table>
+    </details>
+    <a href="audit.json">Private audit JSON</a>
+  </main>
+  <script>
+    const audit = __AUDIT__,
+      el = (id) => document.getElementById(id),
+      seconds = (t) => (t / 1000).toFixed(3);
+    const song = el("song"),
+      win = el("window"),
+      mix = el("mix"),
+      stem = el("stem"),
+      canvas = el("plot");
+    let row,
+      range,
+      stopAt = null;
+    el("stats").textContent =
+      audit.measured +
+      " / " +
+      audit.candidates +
+      " analyzed · " +
+      (audit.coverage.disposition.questionable?.songs ?? 0) +
+      " questionable";
+    for (const [group, counts] of Object.entries(audit.coverage)) {
+      for (const [name, c] of Object.entries(counts)) {
+        const tr = el("coverage").insertRow();
+        for (const v of [
+          group,
+          name,
+          c.songs,
+          seconds(c.duration_ms) +
+            (c.unknown_duration ? " + " + c.unknown_duration + " unknown" : ""),
+          c.events || "—",
+        ])
+          tr.insertCell().textContent = v;
+      }
+    }
+    audit.rows.forEach((r, i) =>
+      song.add(
+        new Option("#" + r.rank + "   ·   Simfile " + r.simfile_id + "   /   " + r.disposition, i),
+      ),
+    );
+    function seek(t) {
+      for (const audio of [mix, stem]) if (audio.hasAttribute("src")) audio.currentTime = t / 1000;
+    }
+    function draw() {
+      range = row.timing.windows[win.value];
+      const a = range.start_ms,
+        b = range.end_ms,
+        x = (t) => (1800 * (t - a)) / (b - a);
+      el("range").textContent = seconds(a) + " – " + seconds(b) + " s";
+      const ctx = canvas.getContext("2d");
+      ctx.clearRect(0, 0, 1800, 412);
+      const list = [];
+      function mark(t, y, h, color, width = 3) {
+        if (t < a || t >= b) return;
+        ctx.fillStyle = color;
+        ctx.fillRect(x(t), y, width, h);
+      }
+      row.waveform.forEach((v, i) =>
+        mark(i * 20, 110 - v, 2 * v, "#99aec4", Math.ceil(36000 / (b - a))),
+      );
+      for (const t of row.onsets_ms)
+        if (t >= a && t < b) {
+          mark(t, 0, 220, "#ffc482");
+          list.push([t, "Audio onset", ""]);
+        }
+      for (const p of row.proposals) {
+        for (const t of p.audio_ms || p.chart_ms || [])
+          if (t >= a && t < b) list.push([t, p.reason.replaceAll("_", " "), ""]);
+      }
+      for (const [events, y, color, label] of [
+        [row.chart, 245, "#74e7cb", "Chart"],
+        [row.prediction?.events || [], 330, "#c7a1ff", "Prediction"],
+      ]) {
+        for (const [t, name] of events)
+          if (t >= a && t < b) {
+            mark(t, y, 57, color, 4);
+            list.push([t, label, name]);
+          }
+      }
+      el("events").textContent = list
+        .sort((a, b) => a[0] - b[0])
+        .map(([t, l, n]) => seconds(t) + " s   " + l + "   " + n)
+        .join("\n");
+      const ms = (t) => (t === null ? "—" : t + " ms");
+      el("residual").textContent =
+        range.disposition +
+        " · " +
+        range.hits +
+        " chart attacks · Window lag " +
+        ms(range.offset_ms) +
+        " · Residual " +
+        ms(range.residual_ms);
+      stopAt = null;
+      seek(a);
+    }
+    function selectSong() {
+      row = audit.rows[song.value];
+      const t = row.timing;
+      for (const audio of [mix, stem]) {
+        audio.pause();
+        audio.removeAttribute("src");
+        audio.load();
+      }
+      el("panel").hidden = !t;
+      el("state").textContent = t
+        ? t.state +
+          " · Median lag " +
+          (t.median_offset_ms === null ? "—" : t.median_offset_ms + " ms") +
+          " · " +
+          t.agreeing_windows +
+          "/" +
+          t.active_windows +
+          " active windows agree"
+        : "Missing input";
+      el("reasons").textContent = [
+        ...row.unavailable,
+        ...(row.proposals || []).map(
+          (p) =>
+            "Review " +
+            p.reason +
+            (p.audio_ms || p.chart_ms ? " (" + (p.audio_ms || p.chart_ms).length + ")" : ""),
+        ),
+        ...(row.known_limitations || []),
+      ]
+        .join(" · ")
+        .replaceAll("_", " ");
+      if (!t) return;
+      mix.src = row.simfile_id + ".wav";
+      el("stemLabel").hidden = !row.stem_sha256;
+      if (row.stem_sha256) stem.src = row.simfile_id + "-stem.wav";
+      el("predLabel").textContent = row.prediction
+        ? "Prediction · " + row.prediction.model
+        : "No saved predictions";
+      win.replaceChildren();
+      t.windows.forEach((w, i) => win.add(new Option(seconds(w.start_ms) + " s · " + w.state, i)));
+      draw();
+    }
+    song.onchange = selectSong;
+    win.onchange = draw;
+    canvas.onclick = (e) => {
+      stopAt = null;
+      seek(range.start_ms + (e.offsetX / canvas.clientWidth) * (range.end_ms - range.start_ms));
+    };
+    el("replay").onclick = () => {
+      seek(range.start_ms);
+      stopAt = range.end_ms;
+      mix.play();
+    };
+    mix.ontimeupdate = () => {
+      if (stopAt !== null && mix.currentTime * 1000 >= stopAt) {
+        mix.pause();
+        stopAt = null;
+      }
+    };
+    mix.onplay = () => stem.pause();
+    stem.onplay = () => mix.pause();
+    selectSong();
+  </script>
+</html>

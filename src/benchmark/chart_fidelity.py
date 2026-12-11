@@ -1,0 +1,172 @@
+"""Source-only timing screen. A positive lag means the audio follows the chart."""
+
+from __future__ import annotations
+
+from collections import Counter
+from statistics import median
+
+import numpy as np
+from scipy.ndimage import median_filter
+from scipy.signal import find_peaks
+
+from src.benchmark.models import BenchmarkEvent
+from src.benchmark.scoring import score_events
+
+
+def source_features(samples: np.ndarray, rate: int) -> tuple[list[int], list[int]]:
+    """Measure positive spectral flux and a 50 Hz peak waveform in bounded blocks."""
+    if samples.ndim != 1 or not len(samples) or rate < 1000 or not np.isfinite(samples).all():
+        raise ValueError("expected finite mono audio")
+    hop = round(rate * 0.005)
+    width = 4 * hop
+    padded = np.pad(samples, (width // 2, width // 2))
+    frames = np.lib.stride_tricks.sliding_window_view(padded, width)[::hop]
+    taper = np.hanning(width)
+    previous = np.zeros(width // 2 + 1)
+    flux = []
+    for start in range(0, len(frames), 512):
+        spectra = np.log1p(np.abs(np.fft.rfft(frames[start : start + 512] * taper)))
+        rises = np.diff(spectra, axis=0, prepend=previous[None, :])
+        flux.extend(np.maximum(rises, 0).sum(axis=1))
+        previous = spectra[-1]
+    # Use local background to avoid suppressing a quiet passage after a loud one.
+
+    background = median_filter(flux, size=41)
+    excess = np.maximum(np.asarray(flux) - background, 0)
+    peaks, _ = find_peaks(excess, distance=9, height=np.maximum(1.0, background * 1.5))
+    onsets = [round((int(i) + 0.5) * hop * 1000 / rate) for i in peaks]
+    stride = round(rate / 50)
+    waveform = np.maximum.reduceat(abs(samples), np.arange(0, len(samples), stride))
+    return onsets, np.rint(100 * waveform / max(1e-8, waveform.max())).astype(int).tolist()
+
+
+def _hints(times):
+    return [BenchmarkEvent("audit", t / 1000, "onset", "acoustic") for t in times]
+
+
+def _window(start, end, chart, onsets):
+    """Search ±300 ms. Refuse periodic aliases and weak peaks."""
+    times = np.array([t for t in chart if start <= t < end])
+    peaks = np.array([t for t in onsets if start - 300 <= t < end + 300])
+    row = dict(
+        start_ms=start,
+        end_ms=end,
+        hits=len(times),
+        state="insufficient_evidence",
+        offset_ms=None,
+        residual_ms=None,
+        disposition="unverified",
+    )
+    if len(times) < 5 or len(peaks) < 5:
+        return row
+    shifts = np.arange(-300, 301, 5)
+    shifted = times[:, None] + shifts
+    idx = np.searchsorted(peaks, shifted)
+    distance = np.minimum(
+        abs(shifted - peaks[np.maximum(0, idx - 1)]),
+        abs(shifted - peaks[np.minimum(idx, len(peaks) - 1)]),
+    )
+    support = np.maximum(0, 1 - distance / 35).mean(axis=0)
+    best = int(np.argmax(support))
+    lag = int(shifts[best])
+    rival = max(support[abs(shifts - lag) >= 45])
+    row.update(
+        support=round(float(support[best]), 4), margin=round(float(support[best] - rival), 4)
+    )
+    if support[best] < 0.45 or support[best] - rival < 0.10 or abs(lag) == 300:
+        row.update(state="ambiguous", disposition="questionable")
+        return row
+    matches = score_events(_hints(times.tolist()), _hints(peaks.tolist()), 0.035, -lag / 1000)
+    if len(matches.matches) < max(5, len(times) * 0.55):
+        return row
+    offsets = [round(m.timing_error_sec * 1000) + lag for m in matches.matches]
+    offset = round(median(offsets))
+    row.update(
+        state="measured",
+        offset_ms=offset,
+        matched=len(offsets),
+        median_abs_error_ms=median(abs(x - offset) for x in offsets),
+    )
+    return row
+
+
+def measure_timing(chart, onsets, duration_ms):
+    """Partition the recording, keeping inactive and uncertain ranges visible."""
+    count = min(12, max(1, duration_ms // 4000))
+    edges = [duration_ms * i // count for i in range(count + 1)]
+    windows = [_window(a, b, chart, onsets) for a, b in zip(edges, edges[1:])]
+    measured = [w for w in windows if w["state"] == "measured"]
+    offsets = [w["offset_ms"] for w in measured]
+    state = "insufficient_evidence"
+    estimate = round(median(offsets)) if offsets else None
+    agreeing = 0
+    for w in measured:
+        w["residual_ms"] = w["offset_ms"] - estimate
+        agreeing += abs(w["residual_ms"]) <= 20
+    active = sum(w["hits"] >= 5 for w in windows)
+    if len(offsets) >= 3 and measured[-1]["start_ms"] - measured[0]["start_ms"] >= duration_ms / 2:
+        if max(offsets) - min(offsets) > 45:
+            state = "suspected_drift"
+        elif agreeing >= 0.75 * active:
+            state = "offset" if abs(estimate) > 20 else "consistent"
+        else:
+            state = "ambiguous"
+    elif any(w["state"] == "ambiguous" for w in windows):
+        state = "ambiguous"
+    for w in measured:
+        w["disposition"] = (
+            "plausible_timing"
+            if state == "consistent" and abs(w["offset_ms"]) <= 20
+            else "questionable"
+        )
+    return dict(
+        state=state,
+        median_offset_ms=estimate,
+        agreeing_windows=agreeing,
+        measured_windows=len(offsets),
+        active_windows=active,
+        windows=windows,
+    )
+
+
+def inspect_source(samples, rate, events):
+    duration = round(1000 * len(samples) / rate)
+    onsets, waveform = source_features(samples, rate)
+    chart = sorted({round(e.time_sec * 1000) for e in events})
+    timing = measure_timing(chart, onsets, duration)
+    state = timing["state"]
+    proposals = []
+    if state in ("offset", "consistent"):
+        lag = timing["median_offset_ms"]
+        if state == "offset":
+            proposals.append(dict(reason="bgm_alignment_problem", chart_shift_ms=lag))
+        # One transient may support several simultaneous lanes. Only compare attack times.
+        result = score_events(_hints(chart), _hints(onsets), 0.05, -lag / 1000)
+        missing = [round(e.time_sec * 1000) + lag for e in result.unmatched_predictions]
+        extra = [round(e.time_sec * 1000) for e in result.unmatched_ground_truth]
+        if missing:
+            proposals.append(dict(reason="suspected_missing_hits", audio_ms=missing))
+        if extra:
+            proposals.append(dict(reason="suspected_extra_hits", chart_ms=extra))
+        if len(missing) + len(extra) > 0.25 * len(chart):
+            proposals.append(dict(reason="check_gameplay_arrangement"))
+    elif state == "suspected_drift":
+        proposals.append(dict(reason="chart_audio_drift"))
+    else:
+        proposals.append(dict(reason="check_audio_revision"))
+    if any(t < 0 or t >= duration for t in chart):
+        proposals.append(dict(reason="chart_outside_recording"))
+    counts = Counter(e.canonical_class for e in events)
+    return dict(
+        duration_ms=duration,
+        timing=timing,
+        onsets_ms=onsets,
+        waveform=waveform,
+        chart=[[round(e.time_sec * 1000), e.canonical_class] for e in events],
+        classes=dict(counts),
+        proposals=proposals,
+        disposition="plausible_timing" if state == "consistent" else "questionable",
+        known_limitations=["instrument_ambiguity", "unknown_completeness"],
+        musical_fidelity=None,
+        decision=None,
+    )
