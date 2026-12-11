@@ -555,6 +555,9 @@ dev = [
     { name = "pytest-cov" },
     { name = "ruff" },
 ]
+hub = [
+    { name = "huggingface-hub" },
+]
 mlflow = [
     { name = "mlflow-skinny" },
 ]
@@ -598,6 +601,7 @@ requires-dist = [
     { name = "crux-client", extras = ["colab"], marker = "extra == 'colab'", editable = "client" },
     { name = "fastapi", specifier = ">=0.100.0" },
     { name = "httpx", specifier = ">=0.25.2" },
+    { name = "huggingface-hub", marker = "extra == 'hub'", specifier = "==1.27.0" },
     { name = "librosa", specifier = ">=0.10.0" },
     { name = "mlflow-skinny", marker = "extra == 'mlflow'", specifier = ">=3.16,<4" },
     { name = "muscriptor", marker = "extra == 'muscriptor'", specifier = "==0.3.0" },
@@ -620,7 +624,7 @@ requires-dist = [
     { name = "uuid6", specifier = ">=2024.1.12" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.23.0" },
 ]
-provides-extras = ["dev", "tfjs", "r2", "muscriptor", "mlflow", "colab"]
+provides-extras = ["dev", "tfjs", "r2", "muscriptor", "mlflow", "hub", "colab"]
 
 [package.metadata.requires-dev]
 dev = [

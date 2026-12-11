@@ -41,6 +41,7 @@ r2 = [
 ]
 muscriptor = ["muscriptor==0.3.0"]
 mlflow = ["mlflow-skinny>=3.16,<4"]
+hub = ["huggingface_hub==1.27.0"]
 colab = ["crux-client[colab]"]
 
 [project.scripts]
