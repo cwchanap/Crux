@@ -75,6 +75,7 @@ def build_reviewed_subset_reference_fixture(
     *,
     eligible_count: int = 36,
     reverse_rows: bool = False,
+    audio_body: bytes | None = None,
     row_specs: tuple[ReviewedSubsetRowSpec, ...] | None = None,
 ) -> ReviewedSubsetReferenceFixture:
     """Build an all-eligible HPA-323 timing + HPA-324 reference population.
@@ -87,6 +88,8 @@ def build_reviewed_subset_reference_fixture(
     prove candidate selection is order-independent.
     """
     ready_row = json.loads(_TIMING_GOLDEN.read_text(encoding="utf-8").splitlines()[0])
+    if audio_body is not None:
+        ready_row["source_audio_content_hash"] = sha256(audio_body).hexdigest()
     if row_specs is None:
         row_specs = tuple(ReviewedSubsetRowSpec() for _ in range(eligible_count))
     if len(row_specs) != eligible_count:
@@ -133,7 +136,7 @@ def build_reviewed_subset_reference_fixture(
             "key": source_audio_key,
             "content_type": "audio/wav",
             "etag": f'"audio-{simfile_id}"',
-            "size": 88244,
+            "size": len(audio_body) if audio_body is not None else 88244,
             "sha256": source_audio_hash,
             "cache_path": f"sha256/{source_audio_hash[:2]}/{source_audio_hash}",
         }
