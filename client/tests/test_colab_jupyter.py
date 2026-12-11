@@ -400,6 +400,44 @@ def test_probe_interrupts_stalled_write_and_cleans_up_without_replay(setup_trans
     refresh.assert_not_called()
 
 
+def test_probe_reports_watchdog_timeout_before_monotonic_deadline(setup_transport, monkeypatch):
+    channels = FakeChannels()
+    requests = setup_transport(channels)
+    monkeypatch.setattr(jupyter, "time", SimpleNamespace(monotonic=lambda: 0.0))
+
+    def timer(_interval, watchdog, *, args):
+        def interrupted_send(_message):
+            watchdog(*args)
+            raise OSError("controlled socket shutdown")
+
+        channels.socket = Mock()
+        channels.send = interrupted_send
+        return Mock()
+
+    monkeypatch.setattr(jupyter, "Timer", timer)
+    with pytest.raises(jupyter.JupyterProbeError, match="timed out"):
+        jupyter.probe_jupyter(_CONNECTION)
+    channels.socket.shutdown.assert_called_once_with(socket.SHUT_RDWR)
+    assert_owned_kernel_cleanup(requests)
+
+
+def test_probe_accepts_success_when_clean_close_crosses_deadline(setup_transport, monkeypatch):
+    requests = setup_transport(FakeChannels())
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(jupyter, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    connect = jupyter.connect
+
+    @contextmanager
+    def close_late(*args, **options):
+        with connect(*args, **options) as channels:
+            yield channels
+        clock.now = 6.0
+
+    monkeypatch.setattr(jupyter, "connect", close_late)
+    jupyter.probe_jupyter(_CONNECTION, timeout=5)
+    assert_owned_kernel_cleanup(requests)
+
+
 def test_probe_reports_cleanup_unconfirmed_after_second_404(setup_transport):
     requests = setup_transport(FakeChannels(), delete_status=404)
     refresh = Mock(return_value=_RENEWED)
