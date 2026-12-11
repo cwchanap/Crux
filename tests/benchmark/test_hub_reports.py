@@ -17,6 +17,7 @@ from click.testing import CliRunner
 
 from experiments.hpa1061.report_fixture import write_synthetic_report
 from experiments.hpa1061.report_trial import _cohort_row, _provenance
+from experiments.hpa1061.trackio_trial import load_report as load_trackio_report
 from src.benchmark import hub_reports
 from src.benchmark.backend_identity import canonical_json_bytes, sha256_hex, strict_json_loads
 from src.benchmark.hub_reports import (
@@ -432,17 +433,62 @@ def test_recovery_after_failed_readback_and_local_restore_conflict(
         patch.setattr(hub, "hf_hub_download", missing_download)
         with pytest.raises(HubReportError, match="could not download the published report"):
             publish_report(bundle, repo_id=_REPO)
+        with pytest.raises(HubReportError, match="could not download the existing report"):
+            publish_report(bundle, repo_id=_REPO)
 
     receipt = publish_report(bundle, repo_id=_REPO)
     assert len(hub.added) == 1
     output = tmp_path / "restore"
     output.mkdir()
-    summary = output / "summary.json"
-    summary.write_bytes(b"existing evidence")
-    with pytest.raises(HubReportError, match="report verification failed"):
+    conflicting_receipt = output / MANIFEST_NAME
+    conflicting_receipt.write_bytes(b"existing evidence")
+    with pytest.raises(HubReportError, match="already exists with different bytes"):
         verify_report(receipt, output_dir=output)
-    assert summary.read_bytes() == b"existing evidence"
-    assert not (output / MANIFEST_NAME).exists()
+    assert list(output.iterdir()) == [conflicting_receipt]
+    assert conflicting_receipt.read_bytes() == b"existing evidence"
+
+
+def test_publish_reports_precommit_os_errors_as_publication_failures(hub, report, monkeypatch):
+    bundle = build_report_bundle(report, kind="cohort", scope="broad")
+
+    def unavailable(*_args, **_kwargs):
+        raise OSError("provider detail")
+
+    for owner, method in ((hub, "repo_info"), (hub_reports, "_hub")):
+        with monkeypatch.context() as patch:
+            patch.setattr(owner, method, unavailable)
+            with pytest.raises(
+                HubReportError, match="^could not complete Hugging Face report publication$"
+            ):
+                publish_report(bundle, repo_id=_REPO)
+    assert not hub.added
+
+
+def test_trackio_handles_missing_raw_50ms_and_rejects_parent_paths(hub, report, tmp_path):
+    bundle = build_report_bundle(report, kind="cohort", scope="broad")
+    output = tmp_path / "restore"
+    verify_report(publish_report(bundle, repo_id=_REPO), output_dir=output)
+    summary_path = output / "summary.json"
+    summary = strict_json_loads(summary_path.read_bytes())
+    summary["aggregates"] = [row for row in summary["aggregates"] if row["tolerance_ms"] != 50]
+    summary_bytes = canonical_json_bytes(summary)
+    summary_path.write_bytes(summary_bytes)
+    manifest_path = output / MANIFEST_NAME
+    manifest = json.loads(manifest_path.read_bytes())
+    manifest["files"]["summary.json"] = {
+        "size_bytes": len(summary_bytes),
+        "sha256": sha256_hex(summary_bytes),
+    }
+    manifest_path.write_text(json.dumps(manifest))
+
+    _, metrics, rows, _ = load_trackio_report(output, "cohort")
+    assert rows and all(row["tolerance_ms"] != 50 for row in rows)
+    assert "raw_50ms_micro_f1" not in metrics
+
+    manifest["files"][".."] = {}
+    manifest_path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="Invalid artifact filename"):
+        load_trackio_report(output, "cohort")
 
 
 def test_paired_summary_preserves_populations_and_uses_the_canonical_validator(hub, evidence):

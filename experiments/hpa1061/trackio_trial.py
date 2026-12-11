@@ -37,7 +37,10 @@ def load_report(directory, kind):
     receipt = json.loads((directory / "receipt.json").read_bytes())
     require(receipt["kind"] == kind, f"Expected a {kind} receipt in {directory}")
     for name, digest in receipt["files"].items():
-        require(Path(name).name == name, f"Invalid artifact filename {name!r}")
+        require(
+            bool(name) and name not in {".", ".."} and Path(name).name == name,
+            f"Invalid artifact filename {name!r}",
+        )
         path = directory / name
         require(
             path.stat().st_size == digest["size_bytes"] and sha256(path) == digest["sha256"],
@@ -80,9 +83,11 @@ def load_report(directory, kind):
             }
             for event in summary["aggregates"]
         ]
-        primary = next(row for row in rows if row["tolerance_ms"] == 50 and row["mode"] == "raw")
+        primary = next(
+            (row for row in rows if row["tolerance_ms"] == 50 and row["mode"] == "raw"), None
+        )
         metrics = {key: val for key, val in summary["population"].items() if key.endswith("_count")}
-        if primary["micro_f1"] is not None:
+        if primary is not None and primary["micro_f1"] is not None:
             metrics["raw_50ms_micro_f1"] = primary["micro_f1"]
     require(bool(rows), f"{kind} table is empty")
     return config, metrics, rows, summary_path

@@ -1,11 +1,33 @@
 import json
 import os
 import stat
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
 
 from scripts import archive_dagshub_evidence as archive
+
+
+def test_download_artifact_reads_to_eof_or_one_byte_past_limit(monkeypatch):
+    monkeypatch.setattr(archive, "REPORT_LIMIT", 6)
+
+    def download(chunks):
+        def request(url, *, stream):
+            assert stream
+            return nullcontext(SimpleNamespace(iter_content=lambda *, chunk_size: chunks))
+
+        monkeypatch.setattr(archive, "request_dagshub", request)
+        return archive.download_artifact("/0/run/artifacts", "report.json")
+
+    assert download(iter([b"ab", b"", b"cd", b"ef"])) == b"abcdef"
+
+    def oversized():
+        yield b"ab"
+        yield b"cdefghi"
+        pytest.fail("oversized artifact continued downloading")
+
+    assert download(oversized()) == b"abcdefg"
 
 
 def test_checkpoint_repairs_only_an_incomplete_tail(tmp_path):
@@ -69,6 +91,20 @@ def test_pack_failure_leaves_no_zip_and_success_never_overwrites(tmp_path):
     with pytest.raises(FileExistsError):
         archive.pack_snapshot(staging, destination, checkpoint)
     assert destination.read_bytes() == original
+
+
+def test_pack_rejects_existing_archive_manifest(tmp_path):
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    archive.write_json(staging / "inventory.json", {"run_ids": []})
+    archive.write_json(staging / "manifest.json", {})
+    checkpoint = tmp_path / "metrics.jsonl"
+    checkpoint.touch()
+    destination = tmp_path / "evidence.zip"
+
+    with pytest.raises(ValueError, match="reserved archive manifest name"):
+        archive.pack_snapshot(staging, destination, checkpoint)
+    assert set(tmp_path.iterdir()) == {staging, checkpoint}
 
 
 @pytest.mark.parametrize("timing_available", [False, True])

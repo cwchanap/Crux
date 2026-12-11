@@ -100,8 +100,13 @@ def request_dagshub(url: str, **kwargs):
 
 def download_artifact(source_root: str, path: str) -> bytes:
     url = f"{TRACKING_URI}/api/2.0/mlflow-artifacts/artifacts{source_root}/{quote(path)}"
+    data = bytearray()
     with request_dagshub(url, stream=True) as response:
-        return response.raw.read(REPORT_LIMIT + 1, decode_content=True)
+        for chunk in response.iter_content(chunk_size=64 * 1024):
+            data.extend(chunk[: REPORT_LIMIT + 1 - len(data)])
+            if len(data) > REPORT_LIMIT:
+                break
+    return bytes(data)
 
 
 def inventory_artifacts(client, run, root) -> list[dict]:
@@ -436,6 +441,8 @@ def pack_snapshot(root: Path, archive: Path, checkpoint: Path):
                     raise ValueError("Unexpected symbolic link in staged evidence")
                 if path.is_file():
                     name = path.relative_to(root).as_posix()
+                    if name == "manifest.json":
+                        raise ValueError("Staged evidence uses the reserved archive manifest name")
                     data = path.read_bytes()
                     bundle.writestr(name, data)
                     manifest["files"][name] = {"bytes": len(data), "sha256": hash_bytes(data)}
