@@ -167,6 +167,7 @@
     </div>
     <details open>
       <summary>Coverage across candidates</summary>
+      <p id="comparison"></p>
       <table>
         <thead>
           <tr>
@@ -201,6 +202,17 @@
       " analyzed · " +
       (audit.coverage.disposition.questionable?.songs ?? 0) +
       " questionable";
+    const { compared, skipped } = audit.hit_comparison;
+    el("comparison").textContent =
+      "Hit comparison covered " +
+      compared.windows +
+      " windows (" +
+      seconds(compared.duration_ms) +
+      " s). Skipped " +
+      skipped.windows +
+      " windows (" +
+      seconds(skipped.duration_ms) +
+      " s) with uncertain timing or insufficient evidence.";
     for (const [group, counts] of Object.entries(audit.coverage)) {
       for (const [name, c] of Object.entries(counts)) {
         const tr = el("coverage").insertRow();
@@ -271,7 +283,8 @@
         " chart attacks · Window lag " +
         ms(range.offset_ms) +
         " · Residual " +
-        ms(range.residual_ms);
+        ms(range.residual_ms) +
+        (range.compare_hits ? " · Hits compared" : " · Hit comparison skipped");
       stopAt = null;
       seek(a);
     }
@@ -288,21 +301,24 @@
         ? t.state +
           " · Median lag " +
           (t.median_offset_ms === null ? "—" : t.median_offset_ms + " ms") +
-          " · " +
-          t.agreeing_windows +
-          "/" +
-          t.active_windows +
-          " active windows agree"
+          (t.active_windows
+            ? " · " + t.agreeing_windows + "/" + t.active_windows + " active windows agree"
+            : " · No active windows")
         : "Missing input";
       el("reasons").textContent = [
         ...row.unavailable,
-        ...(row.proposals || []).map(
-          (p) =>
-            "Review " +
-            p.reason +
-            (p.audio_ms || p.chart_ms ? " (" + (p.audio_ms || p.chart_ms).length + ")" : ""),
-        ),
+        ...(row.proposals || [])
+          .filter((p) => p.reason !== "chart_outside_recording")
+          .map(
+            (p) =>
+              "Review " +
+              p.reason +
+              (p.audio_ms || p.chart_ms ? " (" + (p.audio_ms || p.chart_ms).length + ")" : ""),
+          ),
         ...(row.known_limitations || []),
+        ...(row.proposals || [])
+          .filter((p) => p.reason === "chart_outside_recording")
+          .map((p) => "Outside recording at " + p.chart_ms.map(seconds).join(", ") + " s"),
       ]
         .join(" · ")
         .replaceAll("_", " ");
@@ -318,7 +334,11 @@
       draw();
     }
     song.onchange = selectSong;
-    win.onchange = draw;
+    win.onchange = () => {
+      mix.pause();
+      stem.pause();
+      draw();
+    };
     canvas.onclick = (e) => {
       stopAt = null;
       seek(range.start_ms + (e.offsetX / canvas.clientWidth) * (range.end_ms - range.start_ms));

@@ -30,7 +30,6 @@ def source_features(samples: np.ndarray, rate: int) -> tuple[list[int], list[int
         flux.extend(np.maximum(rises, 0).sum(axis=1))
         previous = spectra[-1]
     # Use local background to avoid suppressing a quiet passage after a loud one.
-
     background = median_filter(flux, size=41)
     excess = np.maximum(np.asarray(flux) - background, 0)
     peaks, _ = find_peaks(excess, distance=9, height=np.maximum(1.0, background * 1.5))
@@ -42,6 +41,12 @@ def source_features(samples: np.ndarray, rate: int) -> tuple[list[int], list[int
 
 def _hints(times):
     return [BenchmarkEvent("audit", t / 1000, "onset", "acoustic") for t in times]
+
+
+def _match_attacks(chart, onsets, tolerance_ms, lag):
+    # Timestamps and lag are integer milliseconds. Put the inclusive cutoff
+    # between bins so float subtraction cannot reject an exact boundary match.
+    return score_events(_hints(chart), _hints(onsets), (tolerance_ms + 0.5) / 1000, -lag / 1000)
 
 
 def _window(start, end, chart, onsets):
@@ -76,7 +81,7 @@ def _window(start, end, chart, onsets):
     if support[best] < 0.45 or support[best] - rival < 0.10 or abs(lag) == 300:
         row.update(state="ambiguous", disposition="questionable")
         return row
-    matches = score_events(_hints(times.tolist()), _hints(peaks.tolist()), 0.035, -lag / 1000)
+    matches = _match_attacks(times.tolist(), peaks.tolist(), 35, lag)
     if len(matches.matches) < max(5, len(times) * 0.55):
         return row
     offsets = [round(m.timing_error_sec * 1000) + lag for m in matches.matches]
@@ -113,10 +118,16 @@ def measure_timing(chart, onsets, duration_ms):
             state = "ambiguous"
     elif any(w["state"] == "ambiguous" for w in windows):
         state = "ambiguous"
+    for w in windows:
+        w["compare_hits"] = (
+            state in ("consistent", "offset")
+            and w["state"] == "measured"
+            and abs(w["residual_ms"]) <= 20
+        )
     for w in measured:
         w["disposition"] = (
             "plausible_timing"
-            if state == "consistent" and abs(w["offset_ms"]) <= 20
+            if state == "consistent" and w["compare_hits"] and abs(w["offset_ms"]) <= 20
             else "questionable"
         )
     return dict(
@@ -127,6 +138,30 @@ def measure_timing(chart, onsets, duration_ms):
         active_windows=active,
         windows=windows,
     )
+
+
+def _hit_proposals(chart, onsets, timing, duration):
+    """Compare only observable times in windows supporting the global estimate."""
+    lag = timing["median_offset_ms"]
+    ranges = [(w["start_ms"], w["end_ms"]) for w in timing["windows"] if w["compare_hits"]]
+
+    def supported(t):
+        return any(a <= t < b for a, b in ranges)
+
+    # Match before filtering: a real pair can straddle a window boundary.
+    # Apply the comparison mask in chart time, then report original timestamps.
+    attacks = [t for t in chart if 0 <= t < duration and 0 <= t + lag < duration]
+    result = _match_attacks(attacks, onsets, 50, lag)
+    missing = [
+        t + lag for e in result.unmatched_predictions if supported(t := round(e.time_sec * 1000))
+    ]
+    extra = [t for e in result.unmatched_ground_truth if supported(t := round(e.time_sec * 1000))]
+    if missing:
+        yield dict(reason="suspected_missing_hits", audio_ms=missing)
+    if extra:
+        yield dict(reason="suspected_extra_hits", chart_ms=extra)
+    if len(missing) + len(extra) > 0.25 * sum(supported(t) for t in attacks):
+        yield dict(reason="check_gameplay_arrangement")
 
 
 def inspect_source(samples, rate, events):
@@ -140,22 +175,19 @@ def inspect_source(samples, rate, events):
         lag = timing["median_offset_ms"]
         if state == "offset":
             proposals.append(dict(reason="bgm_alignment_problem", chart_shift_ms=lag))
-        # One transient may support several simultaneous lanes. Only compare attack times.
-        result = score_events(_hints(chart), _hints(onsets), 0.05, -lag / 1000)
-        missing = [round(e.time_sec * 1000) + lag for e in result.unmatched_predictions]
-        extra = [round(e.time_sec * 1000) for e in result.unmatched_ground_truth]
-        if missing:
-            proposals.append(dict(reason="suspected_missing_hits", audio_ms=missing))
-        if extra:
-            proposals.append(dict(reason="suspected_extra_hits", chart_ms=extra))
-        if len(missing) + len(extra) > 0.25 * len(chart):
-            proposals.append(dict(reason="check_gameplay_arrangement"))
+        proposals.extend(_hit_proposals(chart, onsets, timing, duration))
     elif state == "suspected_drift":
         proposals.append(dict(reason="chart_audio_drift"))
     else:
         proposals.append(dict(reason="check_audio_revision"))
-    if any(t < 0 or t >= duration for t in chart):
-        proposals.append(dict(reason="chart_outside_recording"))
+    outside = [t for t in chart if t < 0 or t >= duration]
+    if outside:
+        proposals.append(dict(reason="chart_outside_recording", chart_ms=outside))
+    plausible = (
+        state == "consistent"
+        and not outside
+        and all(w["disposition"] == "plausible_timing" for w in timing["windows"] if w["hits"] >= 5)
+    )
     counts = Counter(e.canonical_class for e in events)
     return dict(
         duration_ms=duration,
@@ -165,7 +197,7 @@ def inspect_source(samples, rate, events):
         chart=[[round(e.time_sec * 1000), e.canonical_class] for e in events],
         classes=dict(counts),
         proposals=proposals,
-        disposition="plausible_timing" if state == "consistent" else "questionable",
+        disposition="plausible_timing" if plausible else "questionable",
         known_limitations=["instrument_ambiguity", "unknown_completeness"],
         musical_fidelity=None,
         decision=None,

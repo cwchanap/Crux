@@ -485,10 +485,9 @@ def _parse_run_identity(snapshot: Mapping[str, object]) -> _RunIdentity:
     )
 
 
-def _parse_run(path: Path) -> tuple[Mapping[str, object], _RunIdentity, dict[str, _RunItem]]:
-    snapshot: Mapping[str, object] = {}
+def parse_run_snapshot(content: bytes) -> tuple[Mapping[str, object], _RunIdentity]:
+    """Validate the canonical OaF or MuScriptor snapshot and its shared identity."""
     try:
-        content = read_regular_file_no_follow(path)
         value = strict_json_loads(content, require_canonical=True)
         if not isinstance(value, dict):
             _fail("run snapshot must be an object")
@@ -502,12 +501,20 @@ def _parse_run(path: Path) -> tuple[Mapping[str, object], _RunIdentity, dict[str
 
             snapshot = parse_muscriptor_corpus_run(content)
         else:
-            _fail("run snapshot schema is unsupported")
+            raise ComparisonIntegrityError("run snapshot schema is unsupported")
+        return snapshot, _parse_run_identity(snapshot)
     except ComparisonIntegrityError:
         raise
     except (OSError, StrictJsonError, TypeError, ValueError) as error:
+        raise ComparisonIntegrityError(f"invalid run snapshot: {error}") from error
+
+
+def _parse_run(path: Path) -> tuple[Mapping[str, object], _RunIdentity, dict[str, _RunItem]]:
+    try:
+        content = read_regular_file_no_follow(path)
+    except (OSError, ValueError) as error:
         _fail(f"invalid run snapshot: {error}")
-    identity = _parse_run_identity(snapshot)
+    snapshot, identity = parse_run_snapshot(content)
     raw_items = snapshot.get("items")
     if not isinstance(raw_items, list):
         _fail("run snapshot items must be an array")
