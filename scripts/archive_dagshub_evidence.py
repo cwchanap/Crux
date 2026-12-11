@@ -16,7 +16,11 @@ from threading import local
 from urllib.parse import quote, urlsplit
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from src.benchmark.artifact_io import open_regular_file_no_follow, publish_immutable_file
+from src.benchmark.artifact_io import (
+    open_regular_file_no_follow,
+    publish_immutable_file,
+    read_regular_file_no_follow,
+)
 
 TRACKING_URI = "https://dagshub.com/cwchanap/Crux.mlflow"
 REPO_API = "https://dagshub.com/api/v1/repos/cwchanap/Crux"
@@ -405,7 +409,11 @@ def capture_history(root: Path, checkpoint: Path, workers: int):
 def pack_snapshot(root: Path, archive: Path, checkpoint: Path):
     if archive.resolve().is_relative_to(root.resolve()):
         raise ValueError("Write the archive outside the evidence directory")
-    inventory = read_json(root / "inventory.json")
+    # Pack the same inventory bytes used to select and check the reports.
+    inventories = {"inventory.json": read_regular_file_no_follow(root / "inventory.json")}
+    inventory = json.loads(inventories["inventory.json"])
+    metadata_names = {"experiment.json", "experiments.json", "storage.json"}
+    expected_reports = {}
     histories = {source_id: {} for source_id in inventory["run_ids"]}
     with open_regular_file_no_follow(checkpoint) as source:
         for record in read_history_records(source):
@@ -414,7 +422,15 @@ def pack_snapshot(root: Path, archive: Path, checkpoint: Path):
                 histories[record["run_id"]][record["key"]] = record
 
     for source_id, history in histories.items():
-        target = root / "runs" / validate_run_id(source_id)
+        run_name = f"runs/{validate_run_id(source_id)}"
+        target = root / run_name
+        inventory_name = f"{run_name}/artifact-inventory.json"
+        inventories[inventory_name] = read_regular_file_no_follow(root / inventory_name)
+        for record in json.loads(inventories[inventory_name]):
+            if record["status"] == "archived":
+                report_name = f"{run_name}/artifacts/{record['path']}"
+                expected_reports[report_name] = record
+        metadata_names.update({f"{run_name}/run.json", f"{run_name}/metric-history.json"})
         metrics = read_json(target / "run.json")["run"]["data"].get("metrics", [])
         complete, missing = {}, {}
         for metric in metrics:
@@ -443,9 +459,22 @@ def pack_snapshot(root: Path, archive: Path, checkpoint: Path):
                     name = path.relative_to(root).as_posix()
                     if name == "manifest.json":
                         raise ValueError("Staged evidence uses the reserved archive manifest name")
-                    data = path.read_bytes()
+                    acquired = expected_reports.pop(name, None)
+                    if name in inventories:
+                        data = inventories.pop(name)
+                    elif acquired is not None or name in metadata_names:
+                        data = read_regular_file_no_follow(path)
+                    else:
+                        raise ValueError(f"Unexpected staged evidence file {name}")
+                    entry = {"bytes": len(data), "sha256": hash_bytes(data)}
+                    if acquired is not None and (
+                        entry["bytes"] != acquired["bytes"] or entry["sha256"] != acquired["sha256"]
+                    ):
+                        raise ValueError(f"Artifact acquisition mismatch for {name}")
                     bundle.writestr(name, data)
-                    manifest["files"][name] = {"bytes": len(data), "sha256": hash_bytes(data)}
+                    manifest["files"][name] = entry
+            if missing_names := expected_reports.keys() | inventories.keys():
+                raise ValueError(f"Missing staged evidence file {min(missing_names)}")
             bundle.writestr("manifest.json", json.dumps(manifest, indent=2, sort_keys=True) + "\n")
         temporary.close()
         os.link(temporary.name, archive)

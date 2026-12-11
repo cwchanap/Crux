@@ -3,6 +3,7 @@ import os
 import stat
 from contextlib import nullcontext
 from types import SimpleNamespace
+from zipfile import ZipFile
 
 import pytest
 
@@ -105,6 +106,66 @@ def test_pack_rejects_existing_archive_manifest(tmp_path):
     with pytest.raises(ValueError, match="reserved archive manifest name"):
         archive.pack_snapshot(staging, destination, checkpoint)
     assert set(tmp_path.iterdir()) == {staging, checkpoint}
+
+
+@pytest.mark.parametrize(
+    ("change", "error"),
+    [
+        ("changed", "Artifact acquisition mismatch"),
+        ("truncated", "Artifact acquisition mismatch"),
+        ("deleted", "Missing staged evidence file"),
+        ("failed", "Unexpected staged evidence file"),
+        ("unlisted", "Unexpected staged evidence file"),
+        ("intact", None),
+    ],
+)
+def test_pack_checks_staged_reports_against_acquisition_inventory(tmp_path, change, error):
+    source_id = "1" * 32
+    staging = tmp_path / "staging"
+    run_dir = staging / "runs" / source_id
+    reports = run_dir / "artifacts" / "benchmark"
+    reports.mkdir(parents=True)
+    archive.write_json(staging / "inventory.json", {"run_ids": [source_id]})
+    archive.write_json(run_dir / "run.json", {"run": {"data": {}}})
+    content = b'{"items": 1}\n'
+    report_path = reports / "summary.json"
+    report_path.write_bytes(content)
+    records = [
+        {
+            "path": "benchmark/summary.json",
+            "status": "archived",
+            "bytes": len(content),
+            "sha256": archive.hash_bytes(content),
+        },
+        {"path": "benchmark/summary.md", "status": "download_failed", "http_status": 404},
+    ]
+    archive.write_json(run_dir / "artifact-inventory.json", records)
+    checkpoint = tmp_path / "metrics.jsonl"
+    checkpoint.touch()
+    destination = tmp_path / "evidence.zip"
+
+    if change == "changed":
+        report_path.write_bytes(b'{"items": 2}\n')
+    elif change == "truncated":
+        report_path.write_bytes(content[:-1])
+    elif change == "deleted":
+        report_path.unlink()
+    elif change == "failed":
+        (reports / "summary.md").write_text("leftover", encoding="utf-8")
+    elif change == "unlisted":
+        (reports / "other.json").write_bytes(b"{}")
+
+    if error:
+        with pytest.raises(ValueError, match=error):
+            archive.pack_snapshot(staging, destination, checkpoint)
+        assert set(tmp_path.iterdir()) == {staging, checkpoint}
+    else:
+        archive.pack_snapshot(staging, destination, checkpoint)
+        with ZipFile(destination) as bundle:
+            assert bundle.read(report_path.relative_to(staging).as_posix()) == content
+            assert json.loads(bundle.read(f"runs/{source_id}/artifact-inventory.json")) == records
+            assert f"runs/{source_id}/artifacts/benchmark/summary.md" not in bundle.namelist()
+            assert f"runs/{source_id}/metric-history.json" in bundle.namelist()
 
 
 @pytest.mark.parametrize("timing_available", [False, True])
