@@ -3,9 +3,11 @@ from __future__ import annotations
 import json
 import os
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
@@ -205,6 +207,36 @@ def test_colab_recovers_lost_create_response_with_the_same_ids() -> None:
     assert [method for method, _, _ in http.calls[4:]] == ["GET", "DELETE"]
 
 
+@pytest.mark.usefixtures("fast_clock")
+@pytest.mark.parametrize("lost_response", [False, True])
+def test_colab_quota_rejection_only_recovers_if_create_was_uncertain(lost_response):
+    allocation = Allocation.new(T4)
+    quota = Response({}, 429)
+    first = OSError("simulated lost response") if lost_response else quota
+    api, http = _client(first, quota, quota, _finished(allocation), Response({}, 204, b""))
+
+    with pytest.raises(ColabError, match="quota or capacity"):
+        api.allocate(allocation)
+    assert api.release(allocation) is lost_response
+    methods = [method for method, _, _ in http.calls]
+    assert methods == ["POST"] * 3 + (["POST", "DELETE"] if lost_response else [])
+    if lost_response:
+        assert http.calls[3] == http.calls[0]
+
+
+def test_colab_ctrl_c_during_quota_backoff_does_not_allocate_in_cleanup(monkeypatch):
+    def interrupt(_delay):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(colab_api, "time", SimpleNamespace(sleep=interrupt))
+    allocation = Allocation.new(T4)
+    api, http = _client(Response({}, 429))
+    with pytest.raises(KeyboardInterrupt):
+        api.allocate(allocation)
+    assert api.release(allocation) is False
+    assert [method for method, _, _ in http.calls] == ["POST"]
+
+
 def test_colab_explains_api_access_errors_without_provider_messages() -> None:
     payload = {
         "error": {
@@ -240,9 +272,16 @@ def test_colab_reports_unconfirmed_cleanup_when_create_never_finishes(
     assert [method for method, _, _ in http.calls] == ["POST", "GET", "GET"]
 
 
-def test_colab_cannot_delete_a_conflicting_or_unowned_runtime() -> None:
+@pytest.mark.parametrize(
+    "response",
+    [
+        Response({"done": True, "error": {"code": 6, "message": PROXY_TOKEN}}),
+        Response({"error": {"code": 409, "status": "ALREADY_EXISTS", "message": PROXY_TOKEN}}, 409),
+    ],
+)
+def test_colab_cannot_delete_a_conflicting_or_unowned_runtime(response: Response) -> None:
     allocation = Allocation.new(T4)
-    api, http = _client(Response({"done": True, "error": {"code": 6, "message": PROXY_TOKEN}}))
+    api, http = _client(response)
     with pytest.raises(ColabError, match="already exists") as caught:
         api.allocate(allocation)
     assert PROXY_TOKEN not in str(caught.value)
@@ -351,7 +390,23 @@ def test_colab_auth_saves_grant_for_check_and_sends_secrets_as_form_fields(
         assert cache.stat().st_mode & 0o077 == 0
 
     saved["expiry"] = "2000-01-01T00:00:00Z"
+    saved["token_uri"] = "https://untrusted.example.invalid/token"
+    cache.write_text(json.dumps({**saved, "scopes": COLAB_SCOPE}), encoding="utf-8")
+    with pytest.raises(ColabError, match="invalid cached Colab OAuth grant"):
+        with open_colab_api(credentials_path=cache):
+            pytest.fail("Malformed scopes unexpectedly loaded")
     cache.write_text(json.dumps(saved), encoding="utf-8")
+
+    oauth = pytest.importorskip("google.oauth2.credentials")
+    load_grant = oauth.Credentials.from_authorized_user_info
+
+    def load_trusted_grant(_cls, info, *, scopes):
+        assert info["token_uri"] == config["token_uri"]
+        return load_grant(info, scopes=scopes)
+
+    monkeypatch.setattr(
+        oauth.Credentials, "from_authorized_user_info", classmethod(load_trusted_grant)
+    )
 
     def refresh(
         _request: Any, url: str, method: str, body: bytes, headers: dict, **_options: Any
@@ -371,6 +426,26 @@ def test_colab_auth_saves_grant_for_check_and_sends_secrets_as_form_fields(
     with open_colab_api(credentials_path=cache) as api:
         assert api._access_token() == "refreshed-test-access"
     assert json.loads(cache.read_bytes())["token"] == "refreshed-test-access"
+    assert json.loads(cache.read_bytes())["token_uri"] == config["token_uri"]
+
+
+def test_colab_sign_in_save_waits_for_cache_writer(tmp_path):
+    cache = tmp_path / "credentials.json"
+    sign_in = SimpleNamespace(to_json=lambda **_options: '{"token":"new-sign-in-token"}')
+    started = Event()
+
+    def save_sign_in():
+        started.set()
+        colab_api._save_credential(cache, sign_in)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with colab_api._lock_credential_cache(cache):
+            pending = pool.submit(save_sign_in)
+            assert started.wait(timeout=2)
+            with pytest.raises(TimeoutError):
+                pending.result(timeout=0.1)
+        pending.result(timeout=3)
+    assert json.loads(cache.read_bytes())["token"] == "new-sign-in-token"
 
 
 @pytest.mark.parametrize("cache_case", ["replace-fails", "new-grant", "lock-held"])

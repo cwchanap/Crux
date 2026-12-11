@@ -113,6 +113,8 @@ class ColabAPI:
         if not allocation._submitted:
             return False
         self._require_owned(allocation)
+        if allocation._absent:
+            return False
         if allocation._released:
             return True
         try:
@@ -159,12 +161,11 @@ class ColabAPI:
                     creating=allocation,
                 )
             except _RequestError as error:
-                if not error.retryable:
-                    if not possibly_received:
-                        allocation._settled = allocation._absent = True
-                    raise
-                possibly_received = True
-                if attempt == attempts - 1:
+                # A quota rejection can be retried, but it never created a runtime.
+                possibly_received = possibly_received or (error.retryable and error.status != 429)
+                allocation._absent = not possibly_received
+                if not error.retryable or attempt == attempts - 1:
+                    allocation._settled = allocation._absent
                     raise
                 time.sleep(2**attempt)
             else:
@@ -247,6 +248,7 @@ class ColabAPI:
         try:
             if creating is not None:
                 # Only a create handed to the transport needs idempotent recovery.
+                creating._absent = False
                 creating._submitted = True
             response = self._http.request(
                 method, _API_ROOT + path, headers=headers, params=params, json=body
@@ -332,7 +334,7 @@ def _error_description(error: Any, http_status: int | None = None) -> str:
         message = "the Google account or OAuth project lacks Colab API access"
     elif code == 9 or status == "FAILED_PRECONDITION":
         message = "Colab could not allocate T4 standard memory for this account"
-    elif code == 6:
+    elif http_status == 409 or code == 6 or status == "ALREADY_EXISTS":
         message = "Colab reported that the runtime ID already exists"
     else:
         message = "Colab API request failed"
@@ -444,11 +446,14 @@ def open_colab_api(
                 )
             snapshot = cache.read_bytes()
             saved = json.loads(snapshot.decode("utf-8"))
-            if saved.get("client_id") != installed["client_id"] or COLAB_SCOPE not in saved.get(
-                "scopes", []
+            scopes = saved.get("scopes")
+            if (
+                saved.get("client_id") != installed["client_id"]
+                or not isinstance(scopes, list)
+                or COLAB_SCOPE not in scopes
             ):
                 raise ValueError
-            saved.update(client_secret=installed["client_secret"])
+            saved.update(client_secret=installed["client_secret"], token_uri=installed["token_uri"])
             credentials = Credentials.from_authorized_user_info(saved, scopes=[COLAB_SCOPE])
         except (AttributeError, TypeError, OSError, ValueError):
             raise ColabError(
@@ -561,18 +566,20 @@ def _default_credentials_path() -> Path:
 
 
 @contextmanager
-def _lock_credential_cache(path: Path) -> Iterator[None]:
+def _lock_credential_cache(path: Path, *, wait: bool = False) -> Iterator[None]:
     # Lock a separate file so atomic replacement doesn't invalidate the lock.
     with path.with_name(f"{path.name}.lock").open("ab") as lock:
         if os.name == "nt":
             import msvcrt
 
             lock.seek(0)
-            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            mode = msvcrt.LK_LOCK if wait else msvcrt.LK_NBLCK
+            msvcrt.locking(lock.fileno(), mode, 1)
         else:
             import fcntl
 
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            mode = fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB
+            fcntl.flock(lock.fileno(), mode)
         yield
 
 
@@ -580,7 +587,7 @@ def _save_credential(path: Path, credentials: Any, *, expected: bytes | None = N
     payload = credentials.to_json(strip=["client_secret"]).encode("utf-8")
     try:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with _lock_credential_cache(path):
+        with _lock_credential_cache(path, wait=expected is None):
             if expected is not None and (not path.exists() or path.read_bytes() != expected):
                 return expected
             stream = NamedTemporaryFile(dir=path.parent, delete=False)
