@@ -2039,6 +2039,46 @@ def publish_mlflow_cohort_command(
         _publish_mlflow(projection, experiment_name)
 
 
+@benchmark.command("publish-hub-report")
+@click.option(
+    "--repo-id", required=True, help="Existing private Hub Dataset repository (owner/repo)."
+)
+@click.option("--reports", type=click.Path(path_type=Path, file_okay=False), required=True)
+@click.option("--kind", type=click.Choice(("synthetic", "cohort", "paired-summary")), required=True)
+@click.option("--scope", type=click.Choice(_MLFLOW_SCOPE_CHOICES), required=True)
+@click.option("--provenance", type=click.Path(path_type=Path, dir_okay=False))
+def publish_hub_report_command(
+    repo_id: str, reports: Path, kind: str, scope: str, provenance: Path | None
+) -> None:
+    """Publish canonical report evidence and print its exact Hub receipt."""
+    from src.benchmark.backend_identity import strict_json_loads
+    from src.benchmark.hub_reports import build_report_bundle, publish_report
+
+    try:
+        source = strict_json_loads(provenance.read_bytes()) if provenance else None
+        bundle = build_report_bundle(reports, kind=kind, scope=scope, provenance=source)
+        receipt = publish_report(bundle, repo_id=repo_id)
+    except (OSError, ValueError) as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(canonical_json_bytes(asdict(receipt)).decode("utf-8"))
+
+
+@benchmark.command("verify-hub-report")
+@click.option("--receipt", type=click.Path(path_type=Path, dir_okay=False), required=True)
+@click.option("--output-dir", type=click.Path(path_type=Path, file_okay=False))
+def verify_hub_report_command(receipt: Path, output_dir: Path | None) -> None:
+    """Verify a publication receipt against a fresh commit-pinned download."""
+    from src.benchmark.backend_identity import strict_json_loads
+    from src.benchmark.hub_reports import HubReportReceipt, verify_report
+
+    try:
+        publication = HubReportReceipt(**strict_json_loads(receipt.read_bytes()))
+        verify_report(publication, output_dir=output_dir)
+    except (OSError, TypeError, ValueError) as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(canonical_json_bytes(asdict(publication)).decode("utf-8"))
+
+
 @benchmark.command("publish-stem-pilot-summary")
 @click.option("--comparison-root", type=click.Path(path_type=Path, file_okay=False), required=True)
 @click.option("--prepared-root", type=click.Path(path_type=Path, file_okay=False), required=True)

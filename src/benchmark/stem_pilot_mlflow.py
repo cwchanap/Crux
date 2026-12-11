@@ -97,6 +97,14 @@ def staged_summary_snapshot(comparison_root: Path, prepared_root: Path) -> Itera
         yield stage
 
 
+def stem_pilot_report_names(*, include_pipeline_metrics: bool) -> tuple[str, ...]:
+    """Return the files in a flat stem-pilot report directory."""
+    pairs = (f"{left}_vs_{right}__{name}" for left, right in PAIRS for name in PAIR_FILES)
+    preparation = (f"{view}__{name}" for view in VIEW_IDS for name in PREPARATION_FILES)
+    timing = (PIPELINE_METRICS,) if include_pipeline_metrics else ()
+    return (*pairs, *preparation, *timing, SUMMARY_NAME)
+
+
 def _require(condition, message):
     if not condition:
         raise MlflowProjectionError(message)
@@ -527,7 +535,7 @@ def _build_summary(stage):
         "pipeline_metrics_sha256": timing_sha,
     }
     comparison_id = sha256_hex(canonical_json_bytes(identity))
-    result = {
+    return {
         **identity,
         "comparison_id": comparison_id,
         "candidate_reference_policy": "fixed_candidates_not_listening_reviewed",
@@ -537,30 +545,10 @@ def _build_summary(stage):
         "decisions": decisions,
         "metrics": metrics,
     }
-    (stage / SUMMARY_NAME).write_bytes(canonical_json_bytes(result, trailing_newline=True))
-    tags = {
-        "crux.projection_version": PROJECTION_VERSION,
-        "crux.comparison_id": comparison_id,
-        "crux.record_type": "paired_summary",
-        "crux.scope": "pilot",
-        "crux.pilot_scope_sha256": SCOPE_SHA256,
-        **{f"crux.cohort.{label}": cohorts[label]["cohort_id"] for label in COHORT_LABELS},
-    }
-    names = [f"{a}_vs_{b}__{name}" for a, b in PAIRS for name in PAIR_FILES]
-    names.extend(f"{v}__{name}" for v in VIEW_IDS for name in PREPARATION_FILES)
-    if timing_sha is not None:
-        names.append(PIPELINE_METRICS)
-    artifacts = tuple(
-        PublishedArtifact(stage / name, sha256_hex(read_regular_file_no_follow(stage / name)))
-        for name in [*names, SUMMARY_NAME]
-    )
-    return finalize_projection(
-        f"pilot-paired-summary-{comparison_id}", tags, metrics, artifacts, SUMMARY_SEARCH_TAG_KEYS
-    )
 
 
-def build_stem_pilot_projection(stage: Path) -> MlflowProjection:
-    """Validate the staged scientific evidence and project its metrics and artifacts."""
+def validate_stem_pilot_evidence(stage: Path) -> dict:
+    """Validate the seven comparisons and reconstruct their canonical summary."""
     try:
         return _build_summary(stage)
     except MlflowProjectionError:
@@ -576,3 +564,35 @@ def build_stem_pilot_projection(stage: Path) -> MlflowProjection:
         ValueError,
     ) as error:
         raise MlflowProjectionError("invalid stem pilot publication evidence") from error
+
+
+def build_stem_pilot_projection(stage: Path) -> MlflowProjection:
+    """Validate the staged scientific evidence and project its metrics and artifacts."""
+    result = validate_stem_pilot_evidence(stage)
+    comparison_id = result["comparison_id"]
+    cohorts = result["models"]
+    tags = {
+        "crux.projection_version": PROJECTION_VERSION,
+        "crux.comparison_id": comparison_id,
+        "crux.record_type": "paired_summary",
+        "crux.scope": "pilot",
+        "crux.pilot_scope_sha256": SCOPE_SHA256,
+        **{f"crux.cohort.{label}": cohorts[label]["cohort_id"] for label in COHORT_LABELS},
+    }
+    try:
+        (stage / SUMMARY_NAME).write_bytes(canonical_json_bytes(result, trailing_newline=True))
+        artifacts = tuple(
+            PublishedArtifact(stage / name, sha256_hex(read_regular_file_no_follow(stage / name)))
+            for name in stem_pilot_report_names(
+                include_pipeline_metrics=result["pipeline_timing_available"]
+            )
+        )
+    except OSError as error:
+        raise MlflowProjectionError("invalid stem pilot publication evidence") from error
+    return finalize_projection(
+        f"pilot-paired-summary-{comparison_id}",
+        tags,
+        result["metrics"],
+        artifacts,
+        SUMMARY_SEARCH_TAG_KEYS,
+    )
