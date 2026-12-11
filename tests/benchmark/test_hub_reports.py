@@ -16,7 +16,7 @@ from click.testing import CliRunner
 
 from experiments.hpa1061.report_fixture import write_synthetic_report
 from src.benchmark import hub_reports
-from src.benchmark.backend_identity import strict_json_loads
+from src.benchmark.backend_identity import canonical_json_bytes, sha256_hex, strict_json_loads
 from src.benchmark.hub_reports import (
     MANIFEST_NAME,
     HubReportConflict,
@@ -217,6 +217,170 @@ def test_allowlist_rejects_symlink_and_wrong_kind(report, tmp_path):
         build_report_bundle(report, kind="paired-summary", scope="broad")
 
 
+@pytest.mark.parametrize(
+    ("kind", "provenance", "error"),
+    [
+        ("media", None, "unknown report kind or scope"),
+        ("cohort", {"arbitrary": "field"}, "unknown report provenance fields"),
+        ("cohort", {"run_id": ""}, "nonempty strings"),
+        ("cohort", {"source_git_revision": "main"}, "full lowercase Git commit"),
+        ("cohort", {"archive_sha256": "wrong"}, "lowercase SHA-256"),
+    ],
+)
+def test_unrecognized_report_kind_and_invalid_provenance_fail(report, kind, provenance, error):
+    with pytest.raises(HubReportError, match=error):
+        build_report_bundle(report, kind=kind, scope="broad", provenance=provenance)
+
+
+def test_invalid_report_bytes_fail_validation(report):
+    summary = report / "summary.json"
+    summary.write_bytes(b"")
+    with pytest.raises(HubReportError, match="invalid report file size for summary.json"):
+        build_report_bundle(report, kind="cohort", scope="broad")
+    summary.write_bytes(b"{}")
+    with pytest.raises(HubReportError, match="invalid canonical report evidence"):
+        build_report_bundle(report, kind="cohort", scope="broad")
+
+
+def test_publish_revalidates_bundle_files_and_enforces_size_limits(hub, report, monkeypatch):
+    bundle = build_report_bundle(report, kind="cohort", scope="broad")
+    with pytest.raises(HubReportError, match="file set disagrees with the allowlist"):
+        publish_report(
+            replace(bundle, files={**bundle.files, "audio.wav": b"audio"}), repo_id=_REPO
+        )
+    with pytest.raises(HubReportError, match="invalid report file size"):
+        publish_report(replace(bundle, files={**bundle.files, "summary.json": b""}), repo_id=_REPO)
+
+    monkeypatch.setattr(hub_reports, "_MAX_BUNDLE_BYTES", sum(map(len, bundle.files.values())) - 1)
+    with pytest.raises(HubReportError, match="bundle exceeds the size limit"):
+        build_report_bundle(report, kind="cohort", scope="broad")
+    with pytest.raises(HubReportError, match="bundle exceeds the size limit"):
+        publish_report(bundle, repo_id=_REPO)
+    assert hub.added == []
+
+
+def test_tampered_receipts_are_rejected_before_remote_reads(hub, report, monkeypatch):
+    bundle = build_report_bundle(report, kind="cohort", scope="broad")
+    receipt = publish_report(bundle, repo_id=_REPO)
+    hub.downloads.clear()
+    wrong_size = {
+        **receipt.files,
+        "summary.json": {**receipt.files["summary.json"], "size_bytes": True},
+    }
+    for changed, error in (
+        (replace(receipt, identity={}), "missing canonical report identity"),
+        (replace(receipt, repo_type="model"), "invalid receipt repository"),
+        (replace(receipt, files=wrong_size), "invalid receipt file hash or size"),
+        (replace(receipt, fingerprint="f" * 64), "receipt fingerprint or manifest hash"),
+    ):
+        with pytest.raises(HubReportError, match=error):
+            verify_report(changed)
+    monkeypatch.setattr(hub_reports, "_MAX_BUNDLE_BYTES", 1)
+    with pytest.raises(HubReportError, match="receipt bundle exceeds the size limit"):
+        verify_report(receipt)
+    assert hub.downloads == []
+
+
+def test_readback_checks_pinned_metadata_manifest_and_identity(hub, report, monkeypatch):
+    bundle = build_report_bundle(report, kind="cohort", scope="broad")
+    receipt = publish_report(bundle, repo_id=_REPO)
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            hub, "repo_info", lambda *_args, **_kwargs: SimpleNamespace(sha="e" * 40, private=True)
+        )
+        with pytest.raises(HubReportError, match="wrong pinned revision"):
+            verify_report(receipt)
+
+    files = hub.revisions[receipt.commit_sha]
+    manifest_path = f"{receipt.path}/{MANIFEST_NAME}"
+    files[manifest_path] = (b"x" * len(bundle.manifest_bytes), receipt.commit_sha)
+    with pytest.raises(HubReportError, match="pinned report manifest disagrees"):
+        verify_report(receipt)
+
+    # Even a self-consistent altered receipt and manifest must match identity from canonical files.
+    manifest = strict_json_loads(bundle.manifest_bytes)
+    manifest.pop("fingerprint")
+    manifest["identity"]["model_id"] = "different-model"
+    fingerprint = sha256_hex(canonical_json_bytes(manifest))
+    changed = canonical_json_bytes({**manifest, "fingerprint": fingerprint}, trailing_newline=True)
+    files[manifest_path] = (changed, receipt.commit_sha)
+    with pytest.raises(HubReportError, match="pinned report identity disagrees"):
+        verify_report(
+            replace(
+                receipt,
+                identity=manifest["identity"],
+                fingerprint=fingerprint,
+                manifest_sha256=sha256_hex(changed),
+            )
+        )
+
+
+def test_split_publication_is_not_reused(hub, report):
+    bundle = build_report_bundle(report, kind="cohort", scope="broad")
+    publish_report(bundle, repo_id=_REPO)
+    hub.record_commit({f"{bundle.path}/summary.md": bundle.files["summary.md"] + b"\n"})
+    with pytest.raises(HubReportConflict, match="one atomic publication"):
+        publish_report(bundle, repo_id=_REPO)
+    assert len(hub.added) == 2
+
+
+def _hub_status_error(status: int) -> httpx.HTTPStatusError:
+    request = httpx.Request("POST", "https://huggingface.co/")
+    response = httpx.Response(status, request=request)
+    return httpx.HTTPStatusError("provider detail", request=request, response=response)
+
+
+def test_remote_errors_are_sanitized_and_parent_races_are_bounded(hub, report, monkeypatch):
+    bundle = build_report_bundle(report, kind="cohort", scope="broad")
+    receipt = publish_report(bundle, repo_id=_REPO)
+    distinct = build_report_bundle(report, kind="cohort", scope="reviewed")
+    attempts = []
+
+    def reject_commit(*_args, **kwargs):
+        attempts.append(kwargs["parent_commit"])
+        raise _hub_status_error(403 if len(attempts) == 1 else 412)
+
+    monkeypatch.setattr(hub, "create_commit", reject_commit)
+    with pytest.raises(HubReportError, match=r"^Hugging Face report request failed \(HTTP 403\)$"):
+        publish_report(distinct, repo_id=_REPO)
+    with pytest.raises(HubReportError, match="main kept changing"):
+        publish_report(distinct, repo_id=_REPO)
+    assert len(attempts) == 1 + hub_reports._MAX_ATTEMPTS
+    assert len(hub.added) == 1
+
+    def unavailable(*_args, **_kwargs):
+        raise httpx.ConnectTimeout("provider detail")
+
+    monkeypatch.setattr(hub, "hf_hub_download", unavailable)
+    with pytest.raises(HubReportError, match=r"^Hugging Face report request failed$"):
+        verify_report(receipt)
+
+
+def test_recovery_after_failed_readback_and_local_restore_conflict(
+    hub, report, monkeypatch, tmp_path
+):
+    bundle = build_report_bundle(report, kind="cohort", scope="broad")
+
+    def missing_download(*_args, **_kwargs):
+        return str(tmp_path / "missing-download")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(hub, "hf_hub_download", missing_download)
+        with pytest.raises(HubReportError, match="could not download the published report"):
+            publish_report(bundle, repo_id=_REPO)
+
+    receipt = publish_report(bundle, repo_id=_REPO)
+    assert len(hub.added) == 1
+    output = tmp_path / "restore"
+    output.mkdir()
+    summary = output / "summary.json"
+    summary.write_bytes(b"existing evidence")
+    with pytest.raises(HubReportError, match="report verification failed"):
+        verify_report(receipt, output_dir=output)
+    assert summary.read_bytes() == b"existing evidence"
+    assert not (output / MANIFEST_NAME).exists()
+
+
 def test_paired_summary_preserves_populations_and_uses_the_canonical_validator(hub, evidence):
     with staged_summary_snapshot(*evidence) as stage:
         projection = build_stem_pilot_projection(stage)
@@ -237,21 +401,27 @@ def test_paired_summary_preserves_populations_and_uses_the_canonical_validator(h
 
 def test_cli_receipt_and_restore(hub, report, tmp_path):
     runner = CliRunner()
+    provenance = tmp_path / "source.json"
+    provenance.write_text(json.dumps({"source_git_revision": "a" * 40, "archive_sha256": "b" * 64}))
+    args = [
+        "--reports",
+        str(report),
+        "--kind",
+        "synthetic",
+        "--scope",
+        "pilot",
+        "--provenance",
+        str(provenance),
+    ]
     result = runner.invoke(
         benchmark,
-        [
-            "publish-hub-report",
-            "--repo-id",
-            _REPO,
-            "--reports",
-            str(report),
-            "--kind",
-            "synthetic",
-            "--scope",
-            "pilot",
-        ],
+        ["publish-hub-report", "--repo-id", _REPO, *args],
     )
     assert result.exit_code == 0, result.output
+    wrong_repo = runner.invoke(
+        benchmark, ["publish-hub-report", "--repo-id", "https://example.com", *args]
+    )
+    assert wrong_repo.exit_code == 1 and "repo ID in the form owner/repo" in wrong_repo.output
     receipt = tmp_path / "publication.json"
     receipt.write_text(result.output, encoding="utf-8")
     output = tmp_path / "restored"
@@ -261,6 +431,16 @@ def test_cli_receipt_and_restore(hub, report, tmp_path):
     assert verified.exit_code == 0, verified.output
     assert strict_json_loads(verified.output.encode()) == strict_json_loads(result.output.encode())
     assert (output / "summary.json").read_bytes() == (report / "summary.json").read_bytes()
+    receipt.write_text("{}", encoding="utf-8")
+    invalid = runner.invoke(benchmark, ["verify-hub-report", "--receipt", str(receipt)])
+    assert invalid.exit_code == 1 and invalid.output.startswith("Error:")
+
+
+def test_publish_without_the_optional_sdk_gives_actionable_error(report, monkeypatch):
+    bundle = build_report_bundle(report, kind="synthetic", scope="pilot")
+    monkeypatch.setitem(sys.modules, "huggingface_hub", None)
+    with pytest.raises(HubReportError, match="install the hub extra"):
+        publish_report(bundle, repo_id=_REPO)
 
 
 def test_offline_bundle_never_imports_optional_sdk(report):
