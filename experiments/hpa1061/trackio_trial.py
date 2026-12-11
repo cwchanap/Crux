@@ -238,7 +238,7 @@ def main():
     args = parser.parse_args()
     output = args.output_dir.resolve()
     if args.phase is None:
-        output.mkdir(parents=True, exist_ok=False)
+        output.mkdir(mode=0o700, parents=True, exist_ok=False)
         env = dict(
             PATH=os.defpath,
             TRACKIO_DIR=str(output / "trackio"),

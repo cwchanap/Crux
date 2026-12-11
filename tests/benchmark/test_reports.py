@@ -24,7 +24,7 @@ from src.benchmark.cohort_scoring import (
     score_cohort,
 )
 from src.benchmark.mapping import map_oaf_prediction
-from src.benchmark.models import BenchmarkEvent
+from src.benchmark.models import BenchmarkEvent, ScoreSummary
 from src.benchmark.prediction_artifact import (
     read_prediction_artifact,
     render_prediction_artifact,
@@ -432,12 +432,24 @@ def test_read_cohort_reports_uses_summary_event_micro_without_recomputing_csv(
 ) -> None:
     artifacts = write_cohort_reports(_result(), tmp_path)
     summary = strict_json_loads(artifacts.summary_json.read_bytes(), require_canonical=True)
-    summary["aggregates"][0]["event_micro"]["tp"] = 99
+    metric = summary["aggregates"][0]["event_micro"]
+    counts = ScoreSummary(99, metric["fp"], metric["fn"])
+    metric.update(tp=99, f1=_report_decimal(counts.f1))
     artifacts.summary_json.write_bytes(canonical_json_bytes(summary))
 
     reports = read_cohort_reports(tmp_path, expected_identity=_identity())
 
     assert reports.aggregates[0].event_micro.true_positives == 99
+
+
+def test_read_cohort_reports_rejects_inconsistent_aggregate_f1(tmp_path: Path) -> None:
+    artifacts = write_cohort_reports(_result(), tmp_path)
+    summary = strict_json_loads(artifacts.summary_json.read_bytes(), require_canonical=True)
+    summary["aggregates"][0]["event_micro"]["f1"] = Decimal("0.5")
+    artifacts.summary_json.write_bytes(canonical_json_bytes(summary))
+
+    with pytest.raises(ReportIntegrityError, match="f1 does not match its event counts"):
+        read_cohort_reports(tmp_path, expected_identity=_identity())
 
 
 def test_read_cohort_reports_rejects_invalid_csv_schema(tmp_path: Path) -> None:

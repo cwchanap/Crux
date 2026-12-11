@@ -28,10 +28,16 @@ Use `huggingface_hub==1.27.0` through the optional `hub` extra. Configure a writ
 
 ```bash
 uv sync --locked --extra hub
-uv run --no-sync crux benchmark publish-hub-report \
-  --repo-id cwchanap/crux-experiment-reports-hpa1061 \
-  --reports "$cohort_reports" --kind cohort --scope broad \
-  --provenance "$cohort_provenance" > hub-receipt.json
+(
+  set -e
+  receipt=$(mktemp .hub-receipt.XXXXXX)
+  trap 'rm -f "$receipt"' EXIT
+  uv run --no-sync crux benchmark publish-hub-report \
+    --repo-id cwchanap/crux-experiment-reports-hpa1061 \
+    --reports "$cohort_reports" --kind cohort --scope broad \
+    --provenance "$cohort_provenance" > "$receipt"
+  mv -f "$receipt" hub-receipt.json
+) &&
 uv run --no-sync crux benchmark verify-hub-report \
   --receipt hub-receipt.json --output-dir restored-cohort
 ```
@@ -125,8 +131,18 @@ uv sync --locked --extra mlflow
 uv run --no-sync python -m scripts.archive_dagshub_evidence collect dagshub-evidence
 uv run --no-sync python -m scripts.archive_dagshub_evidence history dagshub-evidence metric-history.jsonl
 uv run --no-sync python -m scripts.archive_dagshub_evidence pack dagshub-evidence metric-history.jsonl dagshub-evidence.zip
+```
+
+To recover the publication inputs offline, save the retained Drive file as `dagshub-evidence.zip`. Verify the outer digest before restoring the archive into a new directory.
+
+```bash
+printf '%s  %s\n' \
+  84b22a83dd36e9d362a96352d85f729aa8faa494d4c39d061e7c7b18788144b3 dagshub-evidence.zip \
+  | sha256sum --check &&
 uv run --no-sync python -m scripts.archive_dagshub_evidence restore \
-  dagshub-evidence.zip restored-evidence --run-id a068825639be45f08c22acae448f95bf
+  dagshub-evidence.zip restored-evidence &&
+  cohort_reports=restored-evidence/runs/5ec6cd8f33fa40bea1fd2e3ff0060ad2/artifacts/crux-reports &&
+  paired_reports=restored-evidence/runs/61448861da874745b628913bbad27878/artifacts/crux-reports
 ```
 
 ## Acceptance status

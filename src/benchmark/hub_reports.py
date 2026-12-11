@@ -141,7 +141,7 @@ def _report_identity(files: Mapping[str, bytes], kind: str) -> dict[str, str]:
         for name, content in files.items():
             (stage / name).write_bytes(content)
         if kind != "paired-summary":
-            return asdict(load_published_cohort_reports(stage).identity)
+            return asdict(load_published_cohort_reports(stage, verify_markdown=True).identity)
         summary = validate_stem_pilot_evidence(stage)
         if canonical_json_bytes(summary, trailing_newline=True) != files[SUMMARY_NAME]:
             raise HubReportError("stem-pilot summary disagrees with its canonical paired evidence")
@@ -175,7 +175,10 @@ def _file_digests(files: Mapping[str, bytes]) -> dict[str, dict[str, str | int]]
 
 
 def _manifest_bytes(payload: dict[str, JsonValue], fingerprint: str) -> bytes:
-    return canonical_json_bytes({**payload, "fingerprint": fingerprint}, trailing_newline=True)
+    manifest = canonical_json_bytes({**payload, "fingerprint": fingerprint}, trailing_newline=True)
+    if len(manifest) > _MAX_FILE_BYTES:
+        raise HubReportError("report manifest exceeds the file size limit")
+    return manifest
 
 
 def _build_bundle(
@@ -241,10 +244,13 @@ def build_report_bundle(
 
 def _hub():
     try:
-        from huggingface_hub import CommitOperationAdd, HfApi
+        from huggingface_hub import CommitOperationAdd, HfApi, get_token
     except ImportError as error:
         raise HubReportError("install the hub extra to use Hugging Face publication") from error
-    return HfApi(endpoint="https://huggingface.co", token=True), CommitOperationAdd
+    token = get_token()
+    if not token:
+        raise HubReportError("configure a Hugging Face credential with HF_TOKEN or hf auth login")
+    return HfApi(endpoint="https://huggingface.co", token=token), CommitOperationAdd
 
 
 def _private_revision(api, repo_id: str, revision: str) -> str:

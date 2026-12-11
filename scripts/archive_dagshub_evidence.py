@@ -7,12 +7,16 @@ import hashlib
 import json
 import os
 import re
+import stat
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
+from tempfile import NamedTemporaryFile
 from threading import local
 from urllib.parse import quote, urlsplit
 from zipfile import ZIP_DEFLATED, ZipFile
+
+from src.benchmark.artifact_io import open_regular_file_no_follow, publish_immutable_file
 
 TRACKING_URI = "https://dagshub.com/cwchanap/Crux.mlflow"
 REPO_API = "https://dagshub.com/api/v1/repos/cwchanap/Crux"
@@ -46,17 +50,17 @@ def has_latest_point(points, latest) -> bool:
     )
 
 
-def digest(data: bytes) -> str:
+def hash_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def run_id(value: str) -> str:
+def validate_run_id(value: str) -> str:
     if not RUN_ID_PATTERN.fullmatch(value):
         raise ValueError("Unexpected DagsHub run ID")
     return value
 
 
-def source_client():
+def create_source_client():
     from mlflow.tracking import MlflowClient
 
     uri = os.environ.get("MLFLOW_TRACKING_URI", "").rstrip("/")
@@ -68,7 +72,7 @@ def source_client():
     return MlflowClient(tracking_uri=uri)
 
 
-def source_request(url: str, **kwargs):
+def request_dagshub(url: str, **kwargs):
     import requests
     from requests.adapters import HTTPAdapter
     from urllib3.util import Retry
@@ -96,15 +100,19 @@ def source_request(url: str, **kwargs):
 
 def download_artifact(source_root: str, path: str) -> bytes:
     url = f"{TRACKING_URI}/api/2.0/mlflow-artifacts/artifacts{source_root}/{quote(path)}"
-    with source_request(url, stream=True) as response:
+    with request_dagshub(url, stream=True) as response:
         return response.raw.read(REPORT_LIMIT + 1, decode_content=True)
 
 
 def inventory_artifacts(client, run, root) -> list[dict]:
     from src.benchmark.mlflow_export import REPORT_ARTIFACT_NAMES, REPORT_ARTIFACT_PATH
-    from src.benchmark.stem_pilot_mlflow import stem_pilot_report_names
+    from src.benchmark.stem_pilot_mlflow import (
+        PIPELINE_METRICS,
+        SUMMARY_NAME,
+        stem_pilot_report_names,
+    )
 
-    source_id = run_id(run.info.run_id)
+    source_id = validate_run_id(run.info.run_id)
     source_uri = urlsplit(run.info.artifact_uri)
     if (
         source_uri.scheme != "mlflow-artifacts"
@@ -145,7 +153,12 @@ def inventory_artifacts(client, run, root) -> list[dict]:
     else:
         expected = set()
 
-    for source_path in sorted(set(listed) | expected):
+    summary_path = f"{REPORT_ARTIFACT_PATH}/{SUMMARY_NAME}"
+    timing_path = f"{REPORT_ARTIFACT_PATH}/{PIPELINE_METRICS}"
+    timing_expected = None
+    for source_path in sorted(
+        set(listed) | expected, key=lambda path: (path != summary_path, path)
+    ):
         entry = listed.get(source_path)
         byte_count = entry.file_size if entry else None
         record = {
@@ -154,6 +167,9 @@ def inventory_artifacts(client, run, root) -> list[dict]:
             "bytes_at_source": byte_count,
         }
         records.append(record)
+        if source_path == timing_path and timing_expected is False and entry is None:
+            record["status"] = "not_expected"
+            continue
         if byte_count is not None and byte_count > REPORT_LIMIT:
             record["status"] = "too_large"
             continue
@@ -169,9 +185,16 @@ def inventory_artifacts(client, run, root) -> list[dict]:
                 record["status"] = "size_mismatch"
                 continue
             target = root / "artifacts" / source_path
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(data)
-            record.update(status="archived", sha256=digest(data), bytes=len(data))
+            publish_immutable_file(target, data)
+            record.update(status="archived", sha256=hash_bytes(data), bytes=len(data))
+            if source_path == summary_path:
+                try:
+                    summary = json.loads(data)
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    pass
+                else:
+                    if isinstance(summary, dict):
+                        timing_expected = summary.get("pipeline_timing_available")
         except Exception as error:
             record.update(
                 status="download_failed",
@@ -181,11 +204,27 @@ def inventory_artifacts(client, run, root) -> list[dict]:
     return records
 
 
+def read_bucket_inventory() -> dict:
+    entries = []
+    params = {"paging": "true"}
+    seen_tokens = set()
+    while True:
+        page = request_dagshub(f"{REPO_API}/storage/content/s3/Crux", params=params).json()
+        entries.extend(page["entries"])
+        token = page.get("next_token")
+        if not token:
+            return {**page, "entries": entries}
+        if token in seen_tokens:
+            raise ValueError("DagsHub repeated a storage pagination token")
+        seen_tokens.add(token)
+        params = {"paging": "true", "from_token": token}
+
+
 def collect_snapshot(root: Path, workers: int):
     from google.protobuf.json_format import MessageToDict
     from mlflow.entities import ViewType
 
-    client = source_client()
+    client = create_source_client()
     root.mkdir(mode=0o700)
     experiment = client.get_experiment_by_name(EXPERIMENT)
     if experiment is None:
@@ -206,12 +245,10 @@ def collect_snapshot(root: Path, workers: int):
         page = client.search_experiments(view_type=ViewType.ALL, page_token=page.token)
     write_json(root / "experiments.json", experiments)
 
-    storages = source_request(f"{REPO_API}/storage").json()
+    storages = request_dagshub(f"{REPO_API}/storage").json()
     # This is the repository's default bucket. The benchmark corpus is held
     # separately in R2 and retained reports in Drive and Git.
-    storage_entries = source_request(
-        f"{REPO_API}/storage/content/s3/Crux", params={"paging": "true"}
-    ).json()
+    storage_entries = read_bucket_inventory()
     write_json(root / "storage.json", {"storages": storages, "default_bucket": storage_entries})
 
     page = client.search_runs([experiment.experiment_id], run_view_type=ViewType.ALL)
@@ -225,10 +262,10 @@ def collect_snapshot(root: Path, workers: int):
         )
 
     def collect_run(run):
-        source_id = run_id(run.info.run_id)
+        source_id = validate_run_id(run.info.run_id)
         target = root / "runs" / source_id
         target.mkdir(parents=True)
-        raw = source_request(
+        raw = request_dagshub(
             f"{TRACKING_URI}/api/2.0/mlflow/runs/get", params={"run_id": source_id}
         ).json()
         if raw["run"]["info"]["run_id"] != source_id:
@@ -256,29 +293,52 @@ def collect_snapshot(root: Path, workers: int):
     )
 
 
+def open_history_checkpoint(checkpoint: Path):
+    flags = (
+        os.O_RDWR
+        | os.O_CREAT
+        | os.O_APPEND
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    stream = os.fdopen(os.open(checkpoint, flags, 0o600), "r+b")
+    try:
+        metadata = os.fstat(stream.fileno())
+        if not stat.S_ISREG(metadata.st_mode):
+            raise ValueError("Metric history checkpoint must be a regular file")
+        if os.name == "posix" and stat.S_IMODE(metadata.st_mode) != 0o600:
+            os.fchmod(stream.fileno(), 0o600)
+    except BaseException:
+        stream.close()
+        raise
+    return stream
+
+
+def read_history_records(stream, *, repair_tail: bool = False):
+    while line := stream.readline():
+        try:
+            record = json.loads(line)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            if line.endswith(b"\n"):
+                raise
+            if repair_tail:
+                stream.seek(-len(line), os.SEEK_CUR)
+                stream.truncate()
+            return
+        yield record
+        if repair_tail and not line.endswith(b"\n"):
+            stream.write(b"\n")
+
+
 def capture_history(root: Path, checkpoint: Path, workers: int):
-    client = source_client()
+    client = create_source_client()
     runs = read_json(root / "inventory.json")["run_ids"]
     latest = {}
     for source_id in runs:
-        run = read_json(root / "runs" / run_id(source_id) / "run.json")["run"]
+        run = read_json(root / "runs" / validate_run_id(source_id) / "run.json")["run"]
         latest.update(
             ((source_id, metric["key"]), metric) for metric in run["data"].get("metrics", [])
         )
-
-    finished = set()
-    if checkpoint.exists():
-        with checkpoint.open(encoding="utf-8") as source:
-            for line in source:
-                record = json.loads(line)
-                identity = (record["run_id"], record["key"])
-                if identity in latest and has_latest_point(
-                    record.get("points", []), latest[identity]
-                ):
-                    finished.add(identity)
-    keys = {}
-    for source_id, key in latest.keys() - finished:
-        keys.setdefault(key, []).append(source_id)
 
     def fetch_history(entry):
         key, source_ids = entry
@@ -290,7 +350,7 @@ def capture_history(root: Path, checkpoint: Path, workers: int):
         params = [("metric_key", key), ("max_results", limit)]
         params.extend(("run_ids", source_id) for source_id in source_ids)
         try:
-            response = source_request(
+            response = request_dagshub(
                 f"{TRACKING_URI}/api/2.0/mlflow/metrics/get-history-bulk-interval", params=params
             ).json()
             for point in response.get("metrics", []):
@@ -318,12 +378,20 @@ def capture_history(root: Path, checkpoint: Path, workers: int):
             result["points"] = points
         return results
 
-    pending = [(key, sorted(source_ids)) for key, source_ids in sorted(keys.items())]
-    with checkpoint.open("a", encoding="utf-8") as target:
+    with open_history_checkpoint(checkpoint) as target:
+        finished = set()
+        for record in read_history_records(target, repair_tail=True):
+            identity = (record["run_id"], record["key"])
+            if identity in latest and has_latest_point(record.get("points", []), latest[identity]):
+                finished.add(identity)
+        keys = {}
+        for source_id, key in latest.keys() - finished:
+            keys.setdefault(key, []).append(source_id)
+        pending = [(key, sorted(source_ids)) for key, source_ids in sorted(keys.items())]
         with ThreadPoolExecutor(max_workers=workers) as pool:
             for index, results in enumerate(pool.map(fetch_history, pending), 1):
                 for result in results:
-                    target.write(json.dumps(result, sort_keys=True) + "\n")
+                    target.write((json.dumps(result, sort_keys=True) + "\n").encode("utf-8"))
                 target.flush()
                 if index % 100 == 0 or index == len(pending):
                     print(f"Distinct metric keys queried {index}/{len(pending)}", flush=True)
@@ -334,15 +402,14 @@ def pack_snapshot(root: Path, archive: Path, checkpoint: Path):
         raise ValueError("Write the archive outside the evidence directory")
     inventory = read_json(root / "inventory.json")
     histories = {source_id: {} for source_id in inventory["run_ids"]}
-    with checkpoint.open(encoding="utf-8") as source:
-        for line in source:
-            record = json.loads(line)
+    with open_regular_file_no_follow(checkpoint) as source:
+        for record in read_history_records(source):
             previous = histories[record["run_id"]].get(record["key"], {})
             if record.get("points") or not previous.get("points"):
                 histories[record["run_id"]][record["key"]] = record
 
     for source_id, history in histories.items():
-        target = root / "runs" / run_id(source_id)
+        target = root / "runs" / validate_run_id(source_id)
         metrics = read_json(target / "run.json")["run"]["data"].get("metrics", [])
         complete, missing = {}, {}
         for metric in metrics:
@@ -362,22 +429,25 @@ def pack_snapshot(root: Path, archive: Path, checkpoint: Path):
         print(f"{source_id} {len(complete)}/{len(metrics)} metric series", flush=True)
 
     manifest = {"schema": ARCHIVE_SCHEMA, "files": {}}
-    with ZipFile(archive, "x", compression=ZIP_DEFLATED) as bundle:
-        for path in sorted(root.rglob("*")):
-            if path.is_symlink():
-                raise ValueError("Unexpected symbolic link in staged evidence")
-            if path.is_file():
-                name = path.relative_to(root).as_posix()
-                data = path.read_bytes()
-                bundle.writestr(name, data)
-                manifest["files"][name] = {"bytes": len(data), "sha256": digest(data)}
-        bundle.writestr("manifest.json", json.dumps(manifest, indent=2, sort_keys=True) + "\n")
-    print(f"Archive SHA-256 {digest(archive.read_bytes())}", flush=True)
+    with NamedTemporaryFile(dir=archive.parent, delete_on_close=False) as temporary:
+        with ZipFile(temporary, "w", compression=ZIP_DEFLATED) as bundle:
+            for path in sorted(root.rglob("*")):
+                if path.is_symlink():
+                    raise ValueError("Unexpected symbolic link in staged evidence")
+                if path.is_file():
+                    name = path.relative_to(root).as_posix()
+                    data = path.read_bytes()
+                    bundle.writestr(name, data)
+                    manifest["files"][name] = {"bytes": len(data), "sha256": hash_bytes(data)}
+            bundle.writestr("manifest.json", json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+        temporary.close()
+        os.link(temporary.name, archive)
+    print(f"Archive SHA-256 {hash_bytes(archive.read_bytes())}", flush=True)
 
 
 def restore_snapshot(archive: Path, target: Path, source_id: str | None):
     if source_id is not None:
-        run_id(source_id)
+        validate_run_id(source_id)
     with ZipFile(archive) as bundle:
         manifest = json.loads(bundle.read("manifest.json"))
         names = set(bundle.namelist())
@@ -395,7 +465,7 @@ def restore_snapshot(archive: Path, target: Path, source_id: str | None):
             if path.is_absolute() or ".." in path.parts or "\\" in name or path.as_posix() != name:
                 raise ValueError("Unsafe evidence archive path")
             data = bundle.read(name)
-            if len(data) != record["bytes"] or digest(data) != record["sha256"]:
+            if len(data) != record["bytes"] or hash_bytes(data) != record["sha256"]:
                 raise ValueError(f"Evidence hash mismatch for {name}")
         target.mkdir(mode=0o700)
         for name in files:
@@ -407,7 +477,7 @@ def restore_snapshot(archive: Path, target: Path, source_id: str | None):
     print(f"Verified {len(files)} file hashes at {target}")
 
 
-def main():
+def run_cli():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
     collect = commands.add_parser(
@@ -442,4 +512,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    run_cli()
