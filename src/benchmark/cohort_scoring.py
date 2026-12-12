@@ -771,7 +771,7 @@ def score_cohort(
         frozenset(canonical_diagnostics),
     )
     population = _population_summary(canonical_items)
-    aggregates = _cohort_aggregates(song_scores, canonical_tolerances)
+    aggregates = cohort_aggregates(song_scores, canonical_tolerances)
     return CohortScoreResult(
         identity=identity,
         tolerances_ms=canonical_tolerances,
@@ -837,7 +837,7 @@ def _population_summary(items: tuple[CohortItem, ...]) -> PopulationSummary:
     )
 
 
-def _cohort_aggregates(
+def cohort_aggregates(
     song_scores: tuple[SongScore, ...],
     tolerances_ms: tuple[int, ...],
 ) -> tuple[CohortAggregate, ...]:
@@ -947,7 +947,7 @@ def _score_success_items(
             )
             for mode in SCORE_MODES:
                 score_result = aligned.raw if mode == "raw" else aligned.aligned
-                per_class = _class_scores(score_result)
+                per_class = class_scores(score_result)
                 song_scores.append(
                     SongScore(
                         simfile_id=item.simfile_id,
@@ -969,7 +969,7 @@ def _score_success_items(
     return tuple(song_scores), tuple(diagnostics)
 
 
-def _class_scores(score_result: ScoreResult) -> tuple[ClassScore, ...]:
+def class_scores(score_result: ScoreResult) -> tuple[ClassScore, ...]:
     classes = {match.ground_truth.canonical_class for match in score_result.matches}
     classes.update(match.prediction.canonical_class for match in score_result.matches)
     classes.update(event.canonical_class for event in score_result.unmatched_ground_truth)
