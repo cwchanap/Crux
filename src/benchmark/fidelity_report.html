@@ -167,7 +167,7 @@
     </div>
     <details open>
       <summary>Coverage across candidates</summary>
-      <p id="comparison"></p>
+      <p><span id="attacks"></span><br /><span id="comparison"></span></p>
       <table>
         <thead>
           <tr>
@@ -203,16 +203,11 @@
       (audit.coverage.disposition.questionable?.songs ?? 0) +
       " questionable";
     const { compared, skipped } = audit.hit_comparison;
+    el("attacks").textContent =
+      `Chart attacks · ${compared.attacks} compared · ${skipped.attacks} skipped`;
     el("comparison").textContent =
-      "Hit comparison covered " +
-      compared.windows +
-      " windows (" +
-      seconds(compared.duration_ms) +
-      " s). Skipped " +
-      skipped.windows +
-      " windows (" +
-      seconds(skipped.duration_ms) +
-      " s) with uncertain timing or insufficient evidence.";
+      `Windows · ${compared.windows} compared (${seconds(compared.duration_ms)} s) · ` +
+      `${skipped.windows} skipped (${seconds(skipped.duration_ms)} s)`;
     for (const [group, counts] of Object.entries(audit.coverage)) {
       for (const [name, c] of Object.entries(counts)) {
         const tr = el("coverage").insertRow();
@@ -288,13 +283,12 @@
       const ms = (t) => (t === null ? "—" : t + " ms");
       el("residual").textContent =
         range.disposition +
-        " · " +
-        range.hits +
-        " chart attacks · Window lag " +
+        ` · ${range.compared_hits} of ${range.hits} chart attacks compared` +
+        (range.compare_hits ? "" : " · Window skipped") +
+        " · Window lag " +
         ms(range.offset_ms) +
         " · Residual " +
         ms(range.residual_ms) +
-        (range.compare_hits ? " · Hits compared" : " · Hit comparison skipped") +
         (offset
           ? " · Plot in chart time · Audio " +
             seconds(audioTime(a)) +

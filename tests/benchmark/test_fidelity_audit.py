@@ -70,6 +70,20 @@ def test_strong_peak_still_needs_five_distinct_matches():
     assert window["offset_ms"] is None
 
 
+@pytest.mark.parametrize("hits", range(6))
+def test_sparse_chart_window_affects_disposition_but_not_lag_consensus(hits):
+    chart = CHART[:8] + CHART[8 : 8 + hits] + CHART[16:]
+    row = inspect(chart, chart)
+    timing = row["timing"]
+    assert timing["state"] == "consistent"
+    assert timing["median_offset_ms"] == pytest.approx(0, abs=5)
+    assert timing["active_windows"] == timing["agreeing_windows"] == (4 if hits == 5 else 3)
+    window = timing["windows"][1]
+    assert window["hits"] == hits
+    assert window["disposition"] == ("plausible_timing" if hits == 5 else "unverified")
+    assert row["disposition"] == ("questionable" if 0 < hits < 5 else "plausible_timing")
+
+
 def test_measured_windows_without_consensus_are_ambiguous():
     chart = CHART + [16000 + t for t in CHART[:8]]
     timing = measure_timing(chart, [t if t < 12000 else t + 40 for t in chart], 20000)
