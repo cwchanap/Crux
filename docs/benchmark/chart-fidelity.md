@@ -36,14 +36,21 @@ printf '%s  %s\n' \
 ref=4f5d5e859650cb78a9f78697e8f19ab1ac3e7ea3c86dbea0e1f00c876357c7a3
 timing=372979d42fff94438fe8d844fca2770d430a3c0898a306a4bc46bd8b2887e38f
 echo "Private output in $stage/audit"
+status=0
 uv run --locked python -m src.cli.main benchmark audit-chart-fidelity \
   --scope artifacts/benchmark/hpa-319/september/oaf-fixed-candidate-metrics/scope.json \
   --reference-manifest "$stage/evidence/reference-set/manifests/$ref.jsonl" \
   --timing-manifest "$stage/evidence/reference-timing/manifests/$timing.jsonl" \
   --cache-dir "$stage/source-cache" --output-root "$stage/audit" \
   --stem-manifest "$stage/$prepared/prepared-input-manifest.json" \
-  --prediction-root "$stage/$model" --prediction-snapshot "$stage/$run"
+  --prediction-root "$stage/$model" --prediction-snapshot "$stage/$run" || status=$?
+if [ "$status" -ne 0 ]; then
+  [ "$status" -eq 1 ] && [ -f "$stage/audit/summary.json" ] &&
+    [ -f "$stage/audit/private/audit.json" ] || exit "$status"
+  echo "Partial audit. Check the unavailable counts." >&2
+fi
 sha256sum "$stage/audit/summary.json" "$stage/audit/private/audit.json"
+exit "$status"
 ```
 
 The last two command options for predictions must travel together. Omit both and the stem option for a source-only run. The CLI rejects mismatched scope, reference or timing manifest digests. It reports missing events, unverifiable recordings and analysis failures per candidate, preserves known durations and returns 1 after writing partial coverage. Exit 0 means every candidate was analyzed, including recordings with insufficient evidence.
@@ -57,8 +64,10 @@ Keep the private directory intact for playback. Use a local browser with file ac
 - The original mix is decoded to the same mono PCM16 view as the pilot. Positive log spectral flux over 20 ms frames at approximately 5 ms hops yields onset candidates against a local median background. Non-drum attacks can contribute. Simultaneous chart lanes count once for timing and separately for class coverage.
 - Up to twelve contiguous windows cover the recording. A window needs five distinct chart attacks and five nearby onsets. The lag search spans ±300 ms at 5 ms steps. Each attack contributes linearly decreasing support up to 35 ms from its nearest onset. A peak needs 45% mean support and a 10 percentage point lead over alternatives at least 45 ms away. Search boundaries are ambiguous. One-to-one matches must cover at least five attacks and 55% of the window.
 - Positive lag means the audio follows the chart. Window residuals are relative to the median measured lag. At least three measured windows spanning half the recording are required. Spread above 45 ms flags suspected drift. A stable estimate needs agreement within 20 ms in at least 75% of chart-active windows. Only a stable shift above 20 ms in magnitude yields a proposed chart shift.
-- A stable lag permits one-to-one comparison within ±50 ms, including both boundaries. Matching spans window boundaries. Only measured windows within 20 ms of the median lag contribute hit findings. The report assigns onsets to windows after subtracting the lag and retains their original timestamps for playback. It lists out-of-recording notes separately. Unmatched audio times suggest omissions, unmatched chart times suggest added notes, and combined disagreement above 25% of comparable attacks prompts arrangement review. These are listening cues. Ambiguous timing warrants checking the recording revision. Instrument identity and completeness remain unverified. No correction or acceptance is applied.
-- `hit_comparison` separates compared and skipped windows, durations and distinct chart attacks. It covers analyzed recordings only. Window durations count the full intervals, including any edge attacks shifted beyond the available audio. A recording with an unverified chart-active window or out-of-bounds notes remains questionable even when the global lag is stable.
+- The lag search spaces peaks nine hops apart. Hit comparison retains all distinct peaks above the threshold. Both matching steps maximize the number of one-to-one pairs and then minimize their total absolute timing error. A stable lag permits hit comparison within ±50 ms, including both boundaries. Matches may span windows. Only measured windows within 20 ms of the median lag contribute hit findings.
+- For a stable lag, the plot uses chart time. It subtracts the lag from the waveform, onsets, prediction events and audio findings. The event list retains original timestamps. Clicking the plot or playing a window adds the lag back for playback. Recording bounds are checked before rounding chart times to milliseconds.
+- Unmatched audio times suggest omissions, unmatched chart times suggest added notes, and combined disagreement above 25% of comparable attacks prompts arrangement review. These are listening cues. Ambiguous timing warrants checking the recording revision. Instrument identity and completeness remain unverified. No correction or acceptance is applied.
+- `hit_comparison` separates compared and skipped windows, durations and distinct chart attacks. It covers analyzed recordings only. Window durations count the full intervals. Attacks shifted beyond the available audio count as skipped even in a compared window. The report lists notes outside the original recording separately. A recording with an unverified chart-active window or out-of-bounds notes remains questionable even when the global lag is stable.
 - The density bands are tertiles of the frozen slate using the reviewed-subset event-span calculation. Missing event bodies leave the bands unknown to avoid reranking the remaining songs. Class duration sums the full durations of recordings containing that class. Class and proposal groups overlap. Unknown durations are counted separately.
 
 ## Verification

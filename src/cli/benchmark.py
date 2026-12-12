@@ -685,9 +685,9 @@ def build_reference_set_command(
 @click.option("--timing-manifest", type=click.Path(path_type=Path, dir_okay=False), required=True)
 @click.option("--cache-dir", type=click.Path(path_type=Path, file_okay=False), required=True)
 @click.option("--output-root", type=click.Path(path_type=Path, file_okay=False), required=True)
-@click.option("--stem-manifest", type=click.Path(path_type=Path, dir_okay=False))
-@click.option("--prediction-snapshot", type=click.Path(path_type=Path, dir_okay=False))
-@click.option("--prediction-root", type=click.Path(path_type=Path, file_okay=False))
+@click.option("--stem-manifest", type=Path)
+@click.option("--prediction-snapshot", type=Path)
+@click.option("--prediction-root", type=Path)
 def audit_chart_fidelity_command(**options):
     """Screen the frozen 30 songs and write a private inspection bundle."""
     from src.benchmark.fidelity_audit import run_audit

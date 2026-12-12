@@ -79,6 +79,43 @@ def test_measured_windows_without_consensus_are_ambiguous():
     assert not any(w["compare_hits"] for w in timing["windows"])
 
 
+def test_close_clicks_survive_hit_comparison_while_isolated_omissions_remain_visible():
+    chart = sorted([*CHART, 435])
+    row = inspect([t for t in chart if t != 1050], chart)
+    assert row["timing"]["state"] == "consistent"
+    assert row["proposals"] == [dict(reason="suspected_extra_hits", chart_ms=[1050])]
+
+
+def test_boundary_matches_prefer_minimum_error_without_losing_pairs():
+    timing = dict(median_offset_ms=0, windows=[dict(start_ms=4000, end_ms=8000, compare_hits=True)])
+    assert not list(_hit_proposals([3970, 4005], [4005], timing, 8000))
+    assert not list(_hit_proposals([4005], [3970, 4005], timing, 8000))
+    assert not list(_hit_proposals([4000, 4040], [4040, 4090], timing, 8000))
+
+
+def test_submillisecond_recording_edges_are_classified_before_rounding():
+    row = inspect(CHART, [-0.4, *CHART, 15999.6, 16000])
+    outside = next(p for p in row["proposals"] if p["reason"] == "chart_outside_recording")
+    assert len(outside["chart_ms"]) == 2
+    assert outside["chart_ms"][0] < 0
+    assert row["timing"]["windows"][0]["hits"] == 8
+    assert row["timing"]["windows"][-1]["hits"] == 9
+    assert not any(
+        p["reason"] == "chart_outside_recording"
+        for p in inspect(CHART, [*CHART, 15999.6])["proposals"]
+    )
+
+
+@pytest.mark.parametrize(("shift", "edge"), [(120, 15950), (-120, 50)])
+def test_coverage_excludes_attacks_shifted_out_of_recording(shift, edge):
+    row = inspect([t + shift for t in CHART], [*CHART, edge])
+    summary = audit.coverage([dict(row, density_band="low", unavailable=[])])
+    assert summary["hit_comparison"] == {
+        "compared": {"windows": 4, "duration_ms": 16000, "attacks": 32},
+        "skipped": {"windows": 0, "duration_ms": 0, "attacks": 1},
+    }
+
+
 def fixture_inputs(root, monkeypatch):
     buf = BytesIO()
     sf.write(buf, clicks([t + 95 for t in CHART if t != 620] + [1495]), 16000, format="WAV")
@@ -142,6 +179,22 @@ def test_cli_partial_audit_retains_duration_and_does_not_rerank(tmp_path, monkey
     assert summary["measured"] == 1
     assert summary["coverage"]["unavailable"]["reference_events"]["duration_ms"] == 16000
     assert summary["coverage"]["density"]["unknown"]["songs"] == 2
+
+
+def test_cli_invalid_optional_path_types_keep_source_results(tmp_path, monkeypatch):
+    options = fixture_inputs(tmp_path, monkeypatch)
+    result = invoke_audit(
+        tmp_path / "invalid-paths",
+        **options,
+        stem_manifest=tmp_path,
+        prediction_snapshot=tmp_path,
+        prediction_root=options["scope"],
+    )
+    assert result.exit_code == 0, result.output
+    summary = json.loads(result.output)
+    assert summary["measured"] == 2
+    assert summary["coverage"]["unavailable"]["stem_missing_or_unverified"]["songs"] == 2
+    assert summary["coverage"]["unavailable"]["prediction_missing_or_unverified"]["songs"] == 2
 
 
 def test_cli_reproducible_private_bundle(tmp_path, monkeypatch):
@@ -216,6 +269,14 @@ def test_cli_reproducible_private_bundle(tmp_path, monkeypatch):
         assert absent == dict(data["rows"][0], unavailable=["prediction_missing_or_unverified"])
     assert len(digests) == 2
 
+    loop = tmp_path / "loop"
+    loop.symlink_to(loop)
+    summary = audit.run_audit(
+        **options, output_root=tmp_path / "bad-root", prediction_snapshot=path, prediction_root=loop
+    )
+    assert summary["measured"] == 2
+    assert summary["coverage"]["unavailable"]["prediction_missing_or_unverified"]["songs"] == 2
+
     # An otherwise valid prediction for the same audio but another chart is unusable.
     item["selected_chart_key"] = "100/other.dtx"
     path = tmp_path / "wrong-chart.json"
@@ -274,16 +335,14 @@ def test_only_exact_prediction_overlay(tmp_path, monkeypatch):
         audit._overlay(dict(item, prediction_artifact_sha256="0" * 64), root, [audio])
 
 
-@pytest.mark.parametrize("member_count", [1, 2], ids=["missing", "corrupt"])
-def test_silent_and_unavailable_stems_cannot_change_source_findings(
-    tmp_path, monkeypatch, member_count
-):
+@pytest.mark.parametrize("failure", ["missing", "corrupt", "loop"])
+def test_silent_and_unavailable_stems_cannot_change_source_findings(tmp_path, monkeypatch, failure):
     options = fixture_inputs(tmp_path, monkeypatch)
     source = next((tmp_path / "cache/sha256").glob("*/*"))
     stem = tmp_path / "silent.wav"
     sf.write(stem, np.zeros(44100 * 16), 44100, subtype="PCM_16")
     digest = sha256(stem.read_bytes()).hexdigest()
-    members = pilot._members(member_count)
+    members = pilot._members(1 if failure == "missing" else 2)
     view = pilot.HTDEMUCS_INPUT_VIEW_ID
     manifest = pilot._header(view, "a" * 64, members)
     manifest["rows"] = [
@@ -301,6 +360,12 @@ def test_silent_and_unavailable_stems_cannot_change_source_findings(
         )
         for m in members
     ]
+    if failure == "loop":
+        loop = tmp_path / "loop.wav"
+        loop.symlink_to(loop)
+        manifest["rows"][1]["input_manifest"].update(
+            input_audio_path=loop.name, input_audio_sha256=digest
+        )
     path = tmp_path / "prepared.json"
     path.write_text(json.dumps(manifest))
     output = tmp_path / "stems"
@@ -412,6 +477,11 @@ def test_inclusive_matching_tolerance_is_independent_of_timestamp():
     for shift in (-50, 50):
         assert not list(_hit_proposals(times, [t + shift for t in times], timing, 3000))
     assert list(_hit_proposals(times, [t + 51 for t in times], timing, 3000))
+
+
+def test_out_of_range_shift_cannot_match_an_unobservable_attack():
+    timing = dict(median_offset_ms=120, windows=[dict(start_ms=0, end_ms=4000, compare_hits=True)])
+    assert not list(_hit_proposals([3950], [], timing, 4000))
 
 
 def test_jitter_across_unverified_window_edge_is_not_an_omission():
