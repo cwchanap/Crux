@@ -10,7 +10,7 @@ from click.testing import CliRunner
 
 from src.benchmark import fidelity_audit as audit
 from src.benchmark import stem_pilot_inputs as pilot
-from src.benchmark.chart_fidelity import _hit_proposals, inspect_source
+from src.benchmark.chart_fidelity import _hit_proposals, inspect_source, measure_timing
 from src.benchmark.input_view import FULL_MIX_INPUT_VIEW_ID, load_materialized_audio
 from src.benchmark.models import BenchmarkEvent
 from src.benchmark.oaf_corpus_run import inference_config_sha256, render_oaf_corpus_run
@@ -62,6 +62,23 @@ def test_drift_aliases_and_silence_never_suggest_correction():
         assert row["decision"] is None
 
 
+def test_strong_peak_still_needs_five_distinct_matches():
+    timing = measure_timing(CHART[:8], CHART[:4] + [3600], 4000)
+    window = timing["windows"][0]
+    assert window["support"] == 0.5
+    assert window["state"] == "insufficient_evidence"
+    assert window["offset_ms"] is None
+
+
+def test_measured_windows_without_consensus_are_ambiguous():
+    chart = CHART + [16000 + t for t in CHART[:8]]
+    timing = measure_timing(chart, [t if t < 12000 else t + 40 for t in chart], 20000)
+    assert timing["measured_windows"] == 5
+    assert timing["agreeing_windows"] == 3
+    assert timing["state"] == "ambiguous"
+    assert not any(w["compare_hits"] for w in timing["windows"])
+
+
 def fixture_inputs(root, monkeypatch):
     buf = BytesIO()
     sf.write(buf, clicks([t + 95 for t in CHART if t != 620] + [1495]), 16000, format="WAV")
@@ -98,13 +115,39 @@ def fixture_inputs(root, monkeypatch):
     )
 
 
-def test_cli_reproducible_private_bundle(tmp_path, monkeypatch):
-    options = fixture_inputs(tmp_path, monkeypatch)
-    output = tmp_path / "first"
+def invoke_audit(output, **options):
     args = ["audit-chart-fidelity", "--output-root", str(output)]
     for k, v in options.items():
         args.extend(["--" + k.replace("_", "-"), str(v)])
-    result = CliRunner().invoke(benchmark, args)
+    return CliRunner().invoke(benchmark, args)
+
+
+def test_cli_rejects_unpaired_prediction_arguments(tmp_path, monkeypatch):
+    options = fixture_inputs(tmp_path, monkeypatch)
+    output = tmp_path / "invalid"
+    result = invoke_audit(output, **options, prediction_root=tmp_path)
+    assert result.exit_code == 1
+    assert "supply both prediction snapshot and prediction root" in result.output
+    assert not output.exists()
+
+
+def test_cli_partial_audit_retains_duration_and_does_not_rerank(tmp_path, monkeypatch):
+    options = fixture_inputs(tmp_path, monkeypatch)
+    next((tmp_path / "timing/events").glob("*.jsonl")).write_bytes(b"changed")
+    output = tmp_path / "partial"
+    result = invoke_audit(output, **options)
+    assert result.exit_code == 1
+    summary = json.loads(result.output)
+    assert summary == json.loads((output / "summary.json").read_bytes())
+    assert summary["measured"] == 1
+    assert summary["coverage"]["unavailable"]["reference_events"]["duration_ms"] == 16000
+    assert summary["coverage"]["density"]["unknown"]["songs"] == 2
+
+
+def test_cli_reproducible_private_bundle(tmp_path, monkeypatch):
+    options = fixture_inputs(tmp_path, monkeypatch)
+    output = tmp_path / "first"
+    result = invoke_audit(output, **options)
     assert result.exit_code == 0, (result.output, result.exception)
     summary = json.loads(result.output)
     assert summary["measured"] == summary["candidates"] == 2
@@ -173,6 +216,33 @@ def test_cli_reproducible_private_bundle(tmp_path, monkeypatch):
         assert absent == dict(data["rows"][0], unavailable=["prediction_missing_or_unverified"])
     assert len(digests) == 2
 
+    # An otherwise valid prediction for the same audio but another chart is unusable.
+    item["selected_chart_key"] = "100/other.dtx"
+    path = tmp_path / "wrong-chart.json"
+    path.write_bytes(render_oaf_corpus_run(snapshot))
+    dest = tmp_path / "wrong-chart"
+    audit.run_audit(**options, output_root=dest, prediction_snapshot=path, prediction_root=tmp_path)
+    updated = json.loads((dest / "private/audit.json").read_bytes())["rows"][1]
+    assert updated == dict(data["rows"][1], unavailable=["prediction_missing_or_unverified"])
+
+
+def test_rejects_replaced_manifest_and_quarantined_member(tmp_path, monkeypatch):
+    options = fixture_inputs(tmp_path, monkeypatch)
+    other = build_reviewed_subset_reference_fixture(tmp_path / "other", eligible_count=2)
+    with pytest.raises(ValueError, match="digest mismatch"):
+        audit.run_audit(
+            **dict(options, reference_manifest=other.reference_manifest_path),
+            output_root=tmp_path / "replaced",
+        )
+    refs = audit.load_reference_set_manifest(options["reference_manifest"])
+    first, second = refs.rows
+    blocked = replace(first, view=replace(first.view, eligibility_status="quarantined"))
+    monkeypatch.setattr(
+        audit, "load_reference_set_manifest", lambda _: replace(refs, rows=(blocked, second))
+    )
+    with pytest.raises(ValueError, match="eligibility changed"):
+        audit.run_audit(**options, output_root=tmp_path / "quarantined")
+
 
 def test_missing_inputs_and_changed_lineage(tmp_path, monkeypatch):
     options = fixture_inputs(tmp_path, monkeypatch)
@@ -204,13 +274,16 @@ def test_only_exact_prediction_overlay(tmp_path, monkeypatch):
         audit._overlay(dict(item, prediction_artifact_sha256="0" * 64), root, [audio])
 
 
-def test_silent_and_corrupt_stems_cannot_change_source_findings(tmp_path, monkeypatch):
+@pytest.mark.parametrize("member_count", [1, 2], ids=["missing", "corrupt"])
+def test_silent_and_unavailable_stems_cannot_change_source_findings(
+    tmp_path, monkeypatch, member_count
+):
     options = fixture_inputs(tmp_path, monkeypatch)
     source = next((tmp_path / "cache/sha256").glob("*/*"))
     stem = tmp_path / "silent.wav"
     sf.write(stem, np.zeros(44100 * 16), 44100, subtype="PCM_16")
     digest = sha256(stem.read_bytes()).hexdigest()
-    members = pilot._members(2)
+    members = pilot._members(member_count)
     view = pilot.HTDEMUCS_INPUT_VIEW_ID
     manifest = pilot._header(view, "a" * 64, members)
     manifest["rows"] = [
@@ -233,14 +306,14 @@ def test_silent_and_corrupt_stems_cannot_change_source_findings(tmp_path, monkey
     output = tmp_path / "stems"
     audit.run_audit(**options, stem_manifest=path, output_root=output)
     private = output / "private"
-    silent, corrupt = json.loads((private / "audit.json").read_bytes())["rows"]
+    silent, unavailable = json.loads((private / "audit.json").read_bytes())["rows"]
     assert silent["stem_sha256"] == digest and silent["unavailable"] == []
     assert (private / "101-stem.wav").read_bytes() == stem.read_bytes()
-    assert corrupt["unavailable"] == ["stem_missing_or_unverified"]
+    assert unavailable["unavailable"] == ["stem_missing_or_unverified"]
     assert not (private / "100-stem.wav").exists()
-    assert silent["timing"] == corrupt["timing"]
+    assert silent["timing"] == unavailable["timing"]
     assert silent["timing"]["state"] == "offset"
-    assert silent["proposals"] == corrupt["proposals"]
+    assert silent["proposals"] == unavailable["proposals"]
 
 
 def test_unverified_and_off_recording_attacks_are_not_hit_disagreements():
@@ -292,6 +365,8 @@ def test_invalid_optional_inputs_leave_source_audit_intact(tmp_path, monkeypatch
 
 def test_malformed_run_and_conflicting_map_rejected(tmp_path, monkeypatch):
     fixture = build_reviewed_subset_oaf_fixture(tmp_path, eligible_count=2)
+    with pytest.raises(ValueError, match="lineage mismatch"):
+        audit._load_snapshot(fixture.run_path)
     monkeypatch.setattr(pilot, "REFERENCE_MANIFEST_SHA256", fixture.reference_manifest_path.stem)
     monkeypatch.setattr(pilot, "TIMING_MANIFEST_SHA256", fixture.timing_manifest_path.stem)
     original = json.loads(fixture.run_path.read_bytes())
@@ -306,20 +381,28 @@ def test_malformed_run_and_conflicting_map_rejected(tmp_path, monkeypatch):
             audit._load_snapshot(altered)
 
 
-def test_source_analysis_failure_preserves_remaining_rows(tmp_path, monkeypatch):
+@pytest.mark.parametrize("reason", ["source_decode_failed", "source_analysis_failed"])
+def test_source_failure_preserves_remaining_rows(tmp_path, monkeypatch, reason):
     options = fixture_inputs(tmp_path, monkeypatch)
+    materialize = audit.materialize_full_mix_audio
+
+    def decode(source, path, **kwargs):
+        if path.name == "101.wav" and reason == "source_decode_failed":
+            raise RuntimeError("decode failed")
+        return materialize(source, path, **kwargs)
 
     def analyze(samples, rate, events):
         if events[0].chart_id == "101":
-            raise ValueError("invalid waveform")
+            samples[0] = np.nan
         return inspect_source(samples, rate, events)
 
+    monkeypatch.setattr(audit, "materialize_full_mix_audio", decode)
     monkeypatch.setattr(audit, "inspect_source", analyze)
     output = tmp_path / "partial"
     summary = audit.run_audit(**options, output_root=output)
     assert summary["measured"] == 1
     assert summary["coverage"]["disposition"]["missing_input"]["duration_ms"] == 16000
-    assert summary["coverage"]["unavailable"]["source_analysis_failed"]["songs"] == 1
+    assert summary["coverage"]["unavailable"][reason]["songs"] == 1
     assert (output / "private/100.wav").exists()
 
 
