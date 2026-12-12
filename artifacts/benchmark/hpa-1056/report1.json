@@ -1,0 +1,58 @@
+{
+  "commit_sha": "a39b4f3e16c901be32e6958fa007241279447448",
+  "files": {
+    "items.csv": {
+      "sha256": "1a5193b9cf8e1dba8561b88afed6426dfcf4bba2aa0beb5990c6e44bfce932c9",
+      "size_bytes": 498
+    },
+    "per_class.csv": {
+      "sha256": "820d98e9e21aebd8863b8649cca10b463412377300a47fba2eb30c403b6bcb4b",
+      "size_bytes": 1736
+    },
+    "per_song.csv": {
+      "sha256": "cfb13a4de6be71dd803e06417bd9db3a203bc85d024e4e38285ad355e9e9683b",
+      "size_bytes": 1784
+    },
+    "summary.json": {
+      "sha256": "7506b61be2396e18f77ff9255b8f0482d5873395a22463190d707c65b417e411",
+      "size_bytes": 3332
+    },
+    "summary.md": {
+      "sha256": "5308b3045ff5512f12d9ce4739bbb4201bc553974ae71f5930ebc645cb5d3b12",
+      "size_bytes": 3268
+    }
+  },
+  "fingerprint": "48fffa1b092b3d090cc87187337170c275f3e86a97e2fce6e8a98c401e760f67",
+  "identity": {
+    "backend_descriptor_sha256": "a953092cb45647dafd0d9ab8dafef58effef2bbc6e2a15c0bf4ced7507fd02f2",
+    "backend_id": "magenta-egmd-tf1-94529798-8hit-v1",
+    "cohort_id": "hpa1061-synthetic-cohort-v1",
+    "dataset_cohort_sha256": "86dc86e4ba5abfe3d305b22c97dfcad1b1d4ca9d6acd4729ca01df4444ee3694",
+    "dataset_commit_sha": "4a68ea7ecf6bb90efe6d33bbb9b8787998f69cf2",
+    "dataset_manifest_sha256": "d1adc375646318347c9d7562fea66bd35cf0afb71b097ecd966cfcfe5320b581",
+    "dataset_preprocessing_sha256": "742906078bad53ba7489eb1543c1852fee83fb60a0aa6d707c81faa23fd7cac0",
+    "dataset_reference_version": "crux.excerpts/v1",
+    "dataset_repo_id": "cwchanap/crux-dataset-releases",
+    "dataset_repo_type": "dataset",
+    "dataset_role": "chart",
+    "dataset_split": "development",
+    "dataset_view": "crux.oaf-full-mix-mono44k1-pcm16/v1",
+    "input_view_id": "crux.oaf-full-mix-mono44k1-pcm16/v1",
+    "lane_map_version": "crux.dtx-lane-map/v1",
+    "model_id": "magenta-egmd-ckpt-569400-v1",
+    "model_lock_sha256": "e6bf2059b46101d7c3cd6fdadbe1321415c53500a6c94e9cc692491372106309",
+    "prediction_map_version": "crux.prediction-map/oaf-egmd-8hit-v1",
+    "reference_manifest_sha256": "61ebc2bfb0fa22cb273a95f858d4360183433bd8b00a0e44815f46f2ecfe9bde",
+    "reference_timing_version": "crux.reference-timing/v1",
+    "scoring_version": "crux.single-cohort-scoring/v1",
+    "taxonomy_version": "crux.drum-taxonomy/v1"
+  },
+  "kind": "synthetic",
+  "manifest_sha256": "541686d3fe8491bfe168dbf1962e55ce8b33e85fa7ac3a865eec808e37dec280",
+  "path": "reports/v1/synthetic/pilot/d068272383ab15e2370f15fb4c9ccf6b238b8f99bde41ba451d98fdf7500bd1f",
+  "provenance": {},
+  "publication_version": "crux.hub-report/v1",
+  "repo_id": "cwchanap/crux-experiment-reports-hpa1061",
+  "repo_type": "dataset",
+  "scope": "pilot"
+}
