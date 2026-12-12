@@ -168,9 +168,14 @@ def test_cli_rejects_unpaired_prediction_arguments(tmp_path, monkeypatch):
     assert not output.exists()
 
 
-def test_cli_partial_audit_retains_duration_and_does_not_rerank(tmp_path, monkeypatch):
+@pytest.mark.parametrize("missing", [True, False], ids=["deleted", "corrupt"])
+def test_cli_partial_audit_retains_duration_and_does_not_rerank(tmp_path, monkeypatch, missing):
     options = fixture_inputs(tmp_path, monkeypatch)
-    next((tmp_path / "timing/events").glob("*.jsonl")).write_bytes(b"changed")
+    artifact = next((tmp_path / "timing/events").glob("*.jsonl"))
+    if missing:
+        artifact.unlink()
+    else:
+        artifact.write_bytes(b"changed")
     output = tmp_path / "partial"
     result = invoke_audit(output, **options)
     assert result.exit_code == 1
@@ -335,7 +340,7 @@ def test_only_exact_prediction_overlay(tmp_path, monkeypatch):
         audit._overlay(dict(item, prediction_artifact_sha256="0" * 64), root, [audio])
 
 
-@pytest.mark.parametrize("failure", ["missing", "corrupt", "loop"])
+@pytest.mark.parametrize("failure", ["missing", "corrupt", "loop", "runtime"])
 def test_silent_and_unavailable_stems_cannot_change_source_findings(tmp_path, monkeypatch, failure):
     options = fixture_inputs(tmp_path, monkeypatch)
     source = next((tmp_path / "cache/sha256").glob("*/*"))
@@ -366,6 +371,15 @@ def test_silent_and_unavailable_stems_cannot_change_source_findings(tmp_path, mo
         manifest["rows"][1]["input_manifest"].update(
             input_audio_path=loop.name, input_audio_sha256=digest
         )
+    if failure == "runtime":
+        materialize = pilot.materialize_prepared_audio
+
+        def stage(prepared, row, *args, **kwargs):
+            if row.simfile_id == 100:
+                raise RuntimeError("could not stage stem")
+            return materialize(prepared, row, *args, **kwargs)
+
+        monkeypatch.setattr(pilot, "materialize_prepared_audio", stage)
     path = tmp_path / "prepared.json"
     path.write_text(json.dumps(manifest))
     output = tmp_path / "stems"
@@ -469,6 +483,62 @@ def test_source_failure_preserves_remaining_rows(tmp_path, monkeypatch, reason):
     assert summary["coverage"]["disposition"]["missing_input"]["duration_ms"] == 16000
     assert summary["coverage"]["unavailable"][reason]["songs"] == 1
     assert (output / "private/100.wav").exists()
+    assert not (output / "private/101.wav").exists()
+
+
+@pytest.mark.parametrize(
+    ("error", "cleanup_fails"), [(OSError, False), (sf.SoundFileError, False), (OSError, True)]
+)
+def test_decode_error_cleans_partial_mix_and_keeps_other_sources(
+    tmp_path, monkeypatch, error, cleanup_fails
+):
+    options = fixture_inputs(tmp_path, monkeypatch)
+    read = sf.read
+    output = tmp_path / "partial"
+    failed_mix = output / "private/101.wav"
+
+    def read_audio(path, *args, **kwargs):
+        if path == failed_mix:
+            raise error("cannot read staged mix")
+        return read(path, *args, **kwargs)
+
+    monkeypatch.setattr(sf, "read", read_audio)
+    if cleanup_fails:
+        unlink = type(failed_mix).unlink
+
+        def protected_unlink(path, **kwargs):
+            if path == failed_mix:
+                raise PermissionError("read-only mix")
+            return unlink(path, **kwargs)
+
+        monkeypatch.setattr(type(failed_mix), "unlink", protected_unlink)
+
+    summary = audit.run_audit(**options, output_root=output)
+    assert summary["measured"] == 1
+    assert summary["coverage"]["unavailable"]["source_decode_failed"]["songs"] == 1
+    assert failed_mix.exists() == cleanup_fails
+    assert ("mix_cleanup_failed" in summary["coverage"]["unavailable"]) == cleanup_fails
+    assert (output / "private/100.wav").exists()
+
+
+@pytest.mark.parametrize("lag", [-290, 290])
+def test_window_keeps_full_match_tolerance_at_extreme_lags(lag):
+    chart = [4005, 4760, 5890, 6320, 7995]
+    onsets = [t + lag for t in chart]
+    if lag > 0:
+        onsets[-1] += 35
+    else:
+        onsets[0] -= 35
+    window = measure_timing(chart, onsets, 12000)["windows"][1]
+    assert window["offset_ms"] == lag
+    assert window["matched"] == 5
+
+
+@pytest.mark.parametrize(("lag", "attack", "onset"), [(100, 15910, 15980), (-100, 90, 20)])
+def test_edge_jitter_can_explain_onset_without_counting_unobservable_attack(lag, attack, onset):
+    timing = dict(median_offset_ms=lag, windows=[dict(start_ms=0, end_ms=16000, compare_hits=True)])
+    assert not list(_hit_proposals([attack], [onset], timing, 16000))
+    assert not list(_hit_proposals([attack], [], timing, 16000))
 
 
 def test_inclusive_matching_tolerance_is_independent_of_timestamp():
