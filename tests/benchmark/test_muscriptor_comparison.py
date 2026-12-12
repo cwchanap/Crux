@@ -388,6 +388,13 @@ def _request(tmp_path: Path, oaf: Path, muscriptor: Path, subset: Path | None = 
     )
 
 
+def test_compare_reports_unreadable_run_as_integrity_error(tmp_path: Path, manifest_loaders):
+    request = _request(tmp_path, tmp_path / "missing.json", tmp_path / "right.json")
+    with pytest.raises(ComparisonIntegrityError, match="invalid run snapshot"):
+        compare_oaf_muscriptor(request)
+    assert not request.output_dir.exists()
+
+
 def test_compare_joins_published_song_and_class_rows_without_rescoring(
     tmp_path: Path, manifest_loaders
 ) -> None:
