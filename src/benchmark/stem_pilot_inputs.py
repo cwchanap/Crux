@@ -249,8 +249,10 @@ def materialize_prepared_audio(
         raise ValueError("expected a ready row belonging to this prepared input view")
     root = prepared.path.parent
     destination = output_path.resolve()
+    # Non-strict realpath keeps broken links in the overwrite check without
+    # raising on another member's link loop. The anchored reader rejects links.
     shared_inputs = (
-        (root / ready.input_manifest.input_audio_path).resolve()
+        Path(os.path.realpath(root / ready.input_manifest.input_audio_path))
         for ready in prepared.rows
         if ready.input_manifest is not None
     )

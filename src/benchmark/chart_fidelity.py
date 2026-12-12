@@ -2,18 +2,18 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from collections import Counter
 from statistics import median
 
 import numpy as np
 from scipy.ndimage import median_filter
 from scipy.signal import find_peaks
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import min_weight_full_bipartite_matching
 
-from src.benchmark.models import BenchmarkEvent
-from src.benchmark.scoring import score_events
 
-
-def source_features(samples: np.ndarray, rate: int) -> tuple[list[int], list[int]]:
+def source_features(samples: np.ndarray, rate: int) -> tuple[list[int], list[int], list[int]]:
     """Measure positive spectral flux and a 50 Hz peak waveform in bounded blocks."""
     if samples.ndim != 1 or not len(samples) or rate < 1000 or not np.isfinite(samples).all():
         raise ValueError("expected finite mono audio")
@@ -32,21 +32,40 @@ def source_features(samples: np.ndarray, rate: int) -> tuple[list[int], list[int
     # Use local background to avoid suppressing a quiet passage after a loud one.
     background = median_filter(flux, size=41)
     excess = np.maximum(np.asarray(flux) - background, 0)
-    peaks, _ = find_peaks(excess, distance=9, height=np.maximum(1.0, background * 1.5))
-    onsets = [round((int(i) + 0.5) * hop * 1000 / rate) for i in peaks]
+    height = np.maximum(1.0, background * 1.5)
+
+    def peak_times(distance):
+        peaks, _ = find_peaks(excess, distance=distance, height=height)
+        return [round((int(i) + 0.5) * hop * 1000 / rate) for i in peaks]
+
     stride = round(rate / 50)
     waveform = np.maximum.reduceat(abs(samples), np.arange(0, len(samples), stride))
-    return onsets, np.rint(100 * waveform / max(1e-8, waveform.max())).astype(int).tolist()
-
-
-def _hints(times):
-    return [BenchmarkEvent("audit", t / 1000, "onset", "acoustic") for t in times]
+    levels = np.rint(100 * waveform / max(1e-8, waveform.max())).astype(int).tolist()
+    # Space peaks for the lag search only. Flams can have distinct, closer peaks.
+    return peak_times(9), peak_times(None), levels
 
 
 def _match_attacks(chart, onsets, tolerance_ms, lag):
-    # Timestamps and lag are integer milliseconds. Put the inclusive cutoff
-    # between bins so float subtraction cannot reject an exact boundary match.
-    return score_events(_hints(chart), _hints(onsets), (tolerance_ms + 0.5) / 1000, -lag / 1000)
+    """Maximize pairs, then minimize total absolute error in integer milliseconds."""
+    if not chart or not onsets:
+        return []
+    # Each attack has its own unmatched option. Its cost exceeds the total
+    # possible timing error, so an exact pair cannot displace two valid pairs.
+    penalty = len(chart) * tolerance_ms + 1
+    costs, columns, starts = [], [], [0]
+    for i, t in enumerate(chart):
+        target = t + lag
+        lo = bisect_left(onsets, target - tolerance_ms)
+        hi = bisect_right(onsets, target + tolerance_ms)
+        for j in range(lo, hi):
+            columns.append(j)
+            costs.append(1 + abs(onsets[j] - target))  # Sparse edges must be nonzero.
+        columns.append(len(onsets) + i)
+        costs.append(1 + penalty)
+        starts.append(len(costs))
+    graph = csr_matrix((costs, columns, starts), shape=(len(chart), len(onsets) + len(chart)))
+    rows, cols = min_weight_full_bipartite_matching(graph)
+    return [(chart[i], onsets[j]) for i, j in zip(rows, cols) if j < len(onsets)]
 
 
 def _window(start, end, chart, onsets):
@@ -82,9 +101,9 @@ def _window(start, end, chart, onsets):
         row.update(state="ambiguous", disposition="questionable")
         return row
     matches = _match_attacks(times.tolist(), peaks.tolist(), 35, lag)
-    if len(matches.matches) < max(5, len(times) * 0.55):
+    if len(matches) < max(5, len(times) * 0.55):
         return row
-    offsets = [round(m.timing_error_sec * 1000) + lag for m in matches.matches]
+    offsets = [onset - attack for attack, onset in matches]
     offset = round(median(offsets))
     row.update(
         state="measured",
@@ -93,6 +112,10 @@ def _window(start, end, chart, onsets):
         median_abs_error_ms=median(abs(x - offset) for x in offsets),
     )
     return row
+
+
+def _observable(t, lag, duration):
+    return 0 <= t < duration and 0 <= t + lag < duration
 
 
 def measure_timing(chart, onsets, duration_ms):
@@ -124,6 +147,14 @@ def measure_timing(chart, onsets, duration_ms):
             and w["state"] == "measured"
             and abs(w["residual_ms"]) <= 20
         )
+        w["compared_hits"] = (
+            sum(
+                w["start_ms"] <= t < w["end_ms"] and _observable(t, estimate, duration_ms)
+                for t in chart
+            )
+            if w["compare_hits"]
+            else 0
+        )
     for w in measured:
         w["disposition"] = (
             "plausible_timing"
@@ -150,12 +181,12 @@ def _hit_proposals(chart, onsets, timing, duration):
 
     # Match before filtering: a real pair can straddle a window boundary.
     # Apply the comparison mask in chart time, then report original timestamps.
-    attacks = [t for t in chart if 0 <= t < duration and 0 <= t + lag < duration]
-    result = _match_attacks(attacks, onsets, 50, lag)
-    missing = [
-        t + lag for e in result.unmatched_predictions if supported(t := round(e.time_sec * 1000))
-    ]
-    extra = [t for e in result.unmatched_ground_truth if supported(t := round(e.time_sec * 1000))]
+    attacks = [t for t in chart if _observable(t, lag, duration)]
+    pairs = _match_attacks(attacks, onsets, 50, lag)
+    matched_attacks = {t for t, _ in pairs}
+    matched_onsets = {t for _, t in pairs}
+    missing = [t for t in onsets if t not in matched_onsets and supported(t - lag)]
+    extra = [t for t in attacks if t not in matched_attacks and supported(t)]
     if missing:
         yield dict(reason="suspected_missing_hits", audio_ms=missing)
     if extra:
@@ -165,10 +196,21 @@ def _hit_proposals(chart, onsets, timing, duration):
 
 
 def inspect_source(samples, rate, events):
-    duration = round(1000 * len(samples) / rate)
-    onsets, waveform = source_features(samples, rate)
-    chart = sorted({round(e.time_sec * 1000) for e in events})
-    timing = measure_timing(chart, onsets, duration)
+    timing_onsets, onsets, waveform = source_features(samples, rate)
+    duration_sec = len(samples) / rate
+    duration = max(1, round(1000 * duration_sec))
+
+    def chart_ms(seconds):
+        # Keep the rounded timestamp on the same side of the recording boundary.
+        if seconds < 0:
+            return min(-1, round(seconds * 1000))
+        if seconds >= duration_sec:
+            return max(duration, round(seconds * 1000))
+        return min(duration - 1, round(seconds * 1000))
+
+    notes = [[chart_ms(e.time_sec), e.canonical_class] for e in events]
+    chart = sorted({t for t, _ in notes})
+    timing = measure_timing(chart, timing_onsets, duration)
     state = timing["state"]
     proposals = []
     if state in ("offset", "consistent"):
@@ -194,7 +236,7 @@ def inspect_source(samples, rate, events):
         timing=timing,
         onsets_ms=onsets,
         waveform=waveform,
-        chart=[[round(e.time_sec * 1000), e.canonical_class] for e in events],
+        chart=notes,
         classes=dict(counts),
         proposals=proposals,
         disposition="plausible_timing" if plausible else "questionable",

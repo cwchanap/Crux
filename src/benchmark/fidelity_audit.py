@@ -117,7 +117,7 @@ def _overlay(item, root, views):
     path = item.get("prediction_path")
     if not isinstance(path, str):
         raise ValueError("absent prediction")
-    artifact = read_prediction_artifact(read_input_view_artifact(root.resolve(), path))
+    artifact = read_prediction_artifact(read_input_view_artifact(root, path))
     audio = artifact.prediction.audio
     if (
         not prediction_artifact_matches_run_row(
@@ -231,7 +231,8 @@ def coverage(rows):
             counts = comparison["compared" if window["compare_hits"] else "skipped"]
             counts["windows"] += 1
             counts["duration_ms"] += window["end_ms"] - window["start_ms"]
-            counts["attacks"] += window["hits"]
+            comparison["compared"]["attacks"] += window["compared_hits"]
+            comparison["skipped"]["attacks"] += window["hits"] - window["compared_hits"]
         tally(row, "disposition", row["disposition"])
         tally(row, "density", row["density_band"])
         tally(row, "timing", row.get("timing", {}).get("state", "unavailable"))
@@ -284,8 +285,11 @@ def run_audit(
     digest, items = None, None
     if prediction_snapshot:
         try:
+            prediction_root = prediction_root.resolve(strict=True)
+            if not prediction_root.is_dir():
+                raise ValueError("expected prediction directory")
             digest, items = _load_snapshot(prediction_snapshot, stems)
-        except (OSError, ValueError):
+        except (OSError, ValueError, RuntimeError):
             for row in rows:
                 row["unavailable"].append("prediction_missing_or_unverified")
     output_root.mkdir(parents=True, exist_ok=False, mode=0o700)

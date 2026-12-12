@@ -232,13 +232,21 @@
         new Option("#" + r.rank + "   ·   Simfile " + r.simfile_id + "   /   " + r.disposition, i),
       ),
     );
+    function lag() {
+      return ["consistent", "offset"].includes(row.timing.state) ? row.timing.median_offset_ms : 0;
+    }
+    function audioTime(t) {
+      return Math.max(0, Math.min(row.duration_ms, t + lag()));
+    }
     function seek(t) {
-      for (const audio of [mix, stem]) if (audio.hasAttribute("src")) audio.currentTime = t / 1000;
+      for (const audio of [mix, stem])
+        if (audio.hasAttribute("src")) audio.currentTime = audioTime(t) / 1000;
     }
     function draw() {
       range = row.timing.windows[win.value];
       const a = range.start_ms,
         b = range.end_ms,
+        offset = lag(),
         x = (t) => (1800 * (t - a)) / (b - a);
       el("range").textContent = seconds(a) + " – " + seconds(b) + " s";
       const ctx = canvas.getContext("2d");
@@ -250,24 +258,26 @@
         ctx.fillRect(x(t), y, width, h);
       }
       row.waveform.forEach((v, i) =>
-        mark(i * 20, 110 - v, 2 * v, "#99aec4", Math.ceil(36000 / (b - a))),
+        mark(i * 20 - offset, 110 - v, 2 * v, "#99aec4", Math.ceil(36000 / (b - a))),
       );
       for (const t of row.onsets_ms)
-        if (t >= a && t < b) {
-          mark(t, 0, 220, "#ffc482");
+        if (t - offset >= a && t - offset < b) {
+          mark(t - offset, 0, 220, "#ffc482");
           list.push([t, "Audio onset", ""]);
         }
       for (const p of row.proposals) {
-        for (const t of p.audio_ms || p.chart_ms || [])
-          if (t >= a && t < b) list.push([t, p.reason.replaceAll("_", " "), ""]);
+        for (const t of p.audio_ms || p.chart_ms || []) {
+          const chartTime = p.audio_ms ? t - offset : t;
+          if (chartTime >= a && chartTime < b) list.push([t, p.reason.replaceAll("_", " "), ""]);
+        }
       }
-      for (const [events, y, color, label] of [
-        [row.chart, 245, "#74e7cb", "Chart"],
-        [row.prediction?.events || [], 330, "#c7a1ff", "Prediction"],
+      for (const [events, y, color, label, shift] of [
+        [row.chart, 245, "#74e7cb", "Chart", 0],
+        [row.prediction?.events || [], 330, "#c7a1ff", "Prediction", offset],
       ]) {
         for (const [t, name] of events)
-          if (t >= a && t < b) {
-            mark(t, y, 57, color, 4);
+          if (t - shift >= a && t - shift < b) {
+            mark(t - shift, y, 57, color, 4);
             list.push([t, label, name]);
           }
       }
@@ -284,7 +294,14 @@
         ms(range.offset_ms) +
         " · Residual " +
         ms(range.residual_ms) +
-        (range.compare_hits ? " · Hits compared" : " · Hit comparison skipped");
+        (range.compare_hits ? " · Hits compared" : " · Hit comparison skipped") +
+        (offset
+          ? " · Plot in chart time · Audio " +
+            seconds(audioTime(a)) +
+            " – " +
+            seconds(audioTime(b)) +
+            " s"
+          : "");
       stopAt = null;
       seek(a);
     }
@@ -345,7 +362,7 @@
     };
     el("replay").onclick = () => {
       seek(range.start_ms);
-      stopAt = range.end_ms;
+      stopAt = audioTime(range.end_ms);
       mix.play();
     };
     mix.ontimeupdate = () => {
