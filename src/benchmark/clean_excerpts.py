@@ -223,13 +223,14 @@ def _wav(root, view):
 
 
 class Release:
-    def __init__(self, root, manifest, events):
+    def __init__(self, root, manifest, events, *, recordings=None):
         self.root = root
         self.manifest = manifest
         self.release_id = sha256_hex(manifest.content())
         self.events = events
         self.rows = []
-        for r in manifest.recordings:
+        self.recordings = manifest.recordings if recordings is None else recordings
+        for r in self.recordings:
             for d in r.decisions:
                 identity = [r.source_sha256, r.chart_sha256, d.core_start_ms, d.core_end_ms]
                 self.rows.append(
@@ -309,7 +310,7 @@ class Release:
         return destination
 
     def summary(self):
-        recordings = self.manifest.recordings
+        recordings = self.recordings
         splits = {}
         for split in SPLITS:
             rows = self.examples(split, "chart")
@@ -358,20 +359,38 @@ class Release:
         )
 
 
-def load(root, *, expected_id=None):
-    raw = read_regular_file_no_follow(root / "manifest.json")
+def read_manifest(raw, *, expected_id=None):
+    """Check the frozen manifest before choosing which referenced objects to read."""
     manifest = Manifest.model_validate(strict_json_loads(raw))
     if raw != manifest.content() or (expected_id is not None and expected_id != sha256_hex(raw)):
         raise ValueError("unrecognized or changed release")
+    return manifest
+
+
+def load(root, *, expected_id=None, sources=None, view=None):
+    raw = read_regular_file_no_follow(root / "manifest.json")
+    manifest = read_manifest(raw, expected_id=expected_id)
     events = {}
+    selected = []
     for row in manifest.recordings:
-        for view in row.views:
-            _wav(root, view)
+        if sources is not None and row.source_sha256 not in sources:
+            continue
+        if view is not None:
+            views = [v for v in row.views if v.view == view]
+            if not views:
+                raise ValueError("requested view is absent")
+            # Keep the original mix clock for stem-only materialization.
+            row = row.model_copy(update={"views": views})
+        selected.append(row)
+        for stored in row.views:
+            _wav(root, stored)
         data = _read(root / "events" / (row.reference_sha256 + ".jsonl"), row.reference_sha256)
         events[row.source_sha256] = [
             Label.model_validate(strict_json_loads(line)) for line in data.splitlines()
         ]
-    return Release(root, manifest, events)
+    if sources is not None and set(events) != set(sources):
+        raise ValueError("requested source is absent")
+    return Release(root, manifest, events, recordings=selected)
 
 
 def build(parent, sources, control_path, *, lineage, excerpt_cap=8, budget_ms=240000):

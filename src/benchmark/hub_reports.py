@@ -18,6 +18,7 @@ from src.benchmark.backend_identity import (
     require_sha256,
     sha256_hex,
 )
+from src.benchmark.dataset_identity import DatasetUse
 from src.benchmark.mlflow_export import REPORT_ARTIFACT_NAMES
 from src.benchmark.reports import load_published_cohort_reports
 from src.benchmark.stem_pilot_mlflow import (
@@ -130,7 +131,10 @@ def _report_path(kind: str, scope: str, identity: Mapping[str, str]) -> str:
     canonical_id = identity.get(key)
     if not isinstance(canonical_id, str) or not canonical_id:
         raise HubReportError(f"missing canonical report identity field {key}")
-    # Cohort IDs can contain arbitrary text. The digest is a single safe path component.
+    # Keep pre-dataset publication paths byte-for-byte stable.
+    dataset = DatasetUse.from_identity(identity)
+    if dataset is not None:
+        canonical_id = dataset.content().decode("utf-8") + canonical_id
     version = PUBLICATION_VERSION.rsplit("/", 1)[-1]
     return f"reports/{version}/{kind}/{scope}/{sha256_hex(canonical_id.encode('utf-8'))}"
 
@@ -186,6 +190,7 @@ def _build_bundle(
     scope: str,
     provenance: Mapping[str, str] | None,
     files: Mapping[str, bytes],
+    dataset: DatasetUse | None = None,
 ) -> ReportBundle:
     _check_kind_scope(kind, scope)
     if set(files) != set(_report_names(kind, include_pipeline_metrics=PIPELINE_METRICS in files)):
@@ -200,6 +205,10 @@ def _build_bundle(
     try:
         provenance = _read_provenance(provenance)
         identity = _report_identity(files, kind)
+        if dataset is not None:
+            if identity.get("input_view_id", dataset.view) != dataset.view:
+                raise HubReportError("report and dataset views differ")
+            identity.update(dataset.fields())
         payload = _manifest_payload(kind, scope, identity, provenance, _file_digests(files))
         fingerprint = sha256_hex(canonical_json_bytes(payload))
         return ReportBundle(
@@ -224,6 +233,7 @@ def build_report_bundle(
     kind: str,
     scope: str,
     provenance: Mapping[str, str] | None = None,
+    dataset: DatasetUse | None = None,
 ) -> ReportBundle:
     """Stage the immutable bytes that the report validator and upload will both use."""
     _check_kind_scope(kind, scope)
@@ -239,7 +249,7 @@ def build_report_bundle(
         size += len(files[name])
         if size > _MAX_BUNDLE_BYTES:
             raise HubReportError("report bundle exceeds the size limit")
-    return _build_bundle(kind, scope, provenance, files)
+    return _build_bundle(kind, scope, provenance, files, dataset)
 
 
 def _hub():
@@ -360,7 +370,13 @@ def _verify_report(api, receipt: HubReportReceipt, manifest: bytes) -> ReportBun
                 raise HubReportError(f"pinned report hash disagrees with the receipt for {name}")
             else:
                 files[name] = content
-    bundle = _build_bundle(receipt.kind, receipt.scope, receipt.provenance, files)
+    bundle = _build_bundle(
+        receipt.kind,
+        receipt.scope,
+        receipt.provenance,
+        files,
+        DatasetUse.from_identity(receipt.identity),
+    )
     if bundle.manifest_bytes != manifest:
         raise HubReportError("pinned report identity disagrees with the receipt")
     return bundle
@@ -424,7 +440,13 @@ def _existing_receipt(
 def publish_report(bundle: ReportBundle, *, repo_id: str) -> HubReportReceipt:
     """Commit a validated bundle once and verify its immutable revision before returning."""
     _check_repo_id(repo_id)
-    bundle = _build_bundle(bundle.kind, bundle.scope, bundle.provenance, bundle.files)
+    bundle = _build_bundle(
+        bundle.kind,
+        bundle.scope,
+        bundle.provenance,
+        bundle.files,
+        DatasetUse.from_identity(bundle.identity),
+    )
     try:
         api, add_file = _hub()
         for _ in range(_MAX_ATTEMPTS):
