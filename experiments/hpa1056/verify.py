@@ -7,7 +7,11 @@ from src.benchmark.artifact_io import read_regular_file_no_follow
 from src.benchmark.backend_identity import canonical_json_bytes, sha256_hex, strict_json_loads
 from src.benchmark.cohort_scoring import score_cohort
 from src.benchmark.hub_dataset import DatasetPin, fetch
-from src.benchmark.hub_reports import HubReportReceipt, build_report_bundle, verify_report
+from src.benchmark.hub_reports import (
+    HubReportReceipt,
+    _stage_report_bundle,
+    verify_report,
+)
 from src.benchmark.input_view import FULL_MIX_INPUT_VIEW_ID as MIX
 from src.benchmark.input_view import HTDEMUCS_INPUT_VIEW_ID as STEM
 from src.benchmark.muscriptor_comparison import parse_run_snapshot
@@ -126,7 +130,8 @@ def verify(inputs, out, model):
     if chart.release.examples("development", "benchmark"):
         raise ValueError("expected unverified data")
     result = replay(chart, model, out / "reports")
-    bundle = build_report_bundle(
+    # Only after checking every scored input, bind the replay to the staged bytes.
+    bundle = _stage_report_bundle(
         out / "reports", kind="cohort", scope="pilot", dataset=chart.identity
     )
     (out / "dataset-use.json").write_bytes(chart.identity.content())

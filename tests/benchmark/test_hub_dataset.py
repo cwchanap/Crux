@@ -500,3 +500,58 @@ def test_dataset_cli_errors(tmp_path, hub, monkeypatch):
         result = runner.invoke(benchmark, args)
         assert result.exit_code == 1 and "Hub request failed" in result.output
         assert "private details" not in result.output
+
+
+def test_cohort_needs_scored_selection_even_for_matching_view(tmp_path, hub):
+    pin = upload(fixture(tmp_path / "fixture", 1))
+    use = ds.fetch(pin, tmp_path / "chart", split="development", role="chart", view=MIX).identity
+    reports = tmp_path / "report"
+    write_synthetic_report(reports, cohort_id="example-cohort")
+
+    def build(dataset, **kw):
+        return hub_reports.build_report_bundle(
+            reports, kind="cohort", scope="pilot", dataset=dataset, **kw
+        )
+
+    empty = sha256(b"[]").hexdigest()
+    for change in [
+        dict(split="train", role="training", cohort_sha256=empty, preprocessing_sha256=empty),
+        dict(cohort_sha256=empty),
+        dict(split="train"),
+    ]:
+        with pytest.raises(ValueError, match="nonempty development"):
+            build(use.model_copy(update=change))
+    with pytest.raises(ValueError, match="scoring receipt"):
+        build(use)
+    with pytest.raises(ValueError, match="synthetic"):
+        hub_reports.build_report_bundle(reports, kind="synthetic", scope="pilot", dataset=use)
+
+    scored = hub_reports._stage_report_bundle(reports, kind="cohort", scope="pilot", dataset=use)
+    population = hub_reports.strict_json_loads(scored.files["summary.json"])["population"]
+    receipt = tmp_path / "verified.json"
+    receipt.write_bytes(
+        ds.canonical_json_bytes(
+            dict(
+                development=dict(identity=use.model_dump(), recordings=population["total_count"]),
+                scoring=dict(population=population),
+                report_fingerprint=scored.fingerprint,
+            )
+        )
+    )
+    with pytest.raises(ValueError, match="scoring receipt"):
+        hub_reports.publish_report(scored, repo_id=_REPO)
+    valid = build(use, scoring_receipt=receipt)
+    other = use.model_copy(update={"cohort_sha256": "a" * 64})
+    with pytest.raises(ValueError, match="scoring receipt"):
+        build(other, scoring_receipt=receipt)
+    with pytest.raises(ValueError, match="scoring receipt"):
+        hub_reports.publish_report(
+            replace(valid, identity={**valid.identity, **other.fields()}), repo_id=_REPO
+        )
+    write_synthetic_report(reports, cohort_id="example-cohort", prediction_time=0.8)
+    with pytest.raises(ValueError, match="scoring receipt"):
+        build(use, scoring_receipt=receipt)
+    assert (
+        hub_reports.verify_report(hub_reports.publish_report(valid, repo_id=_REPO)).fingerprint
+        == scored.fingerprint
+    )

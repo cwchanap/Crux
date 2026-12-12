@@ -39,7 +39,9 @@ uv run --no-sync python -m src.cli.main benchmark fetch-hub-dataset \
 
 Repeat `--source-sha256` to select an exact cohort within a split. The reader validates the private repository, full commit, canonical manifest and every requested SHA-256. Missing, corrupt or out-of-split inputs abort consumption. A chart restore includes originals under `originals/<digest>`. Benchmark and training restores use the common six-class vocabulary and materialize eligible clips with local labels under `clips/<example_id>/`. Test selection is disabled. To reopen a partial restore in Python, pass the same source digests and view to `clean_excerpts.load` along with the pinned release ID. The frozen manifest retains all rows.
 
-Pass `--dataset-use restored-chart/dataset-use.json` to `benchmark publish-hub-report` when publishing the corresponding report. The report receipt and path bind the repository, type, dataset commit, manifest hash, reference version, split, cohort digest, use, view and preprocessing digest. Existing reports without dataset pins retain their paths.
+For a real cohort, use the verified replay below. Pass `--reports fresh/reports --kind cohort --scope pilot --dataset-use fresh/dataset-use.json --scoring-receipt fresh/verified.json` to `benchmark publish-hub-report` with the private report repository ID. Use a trusted replay receipt. It binds the development chart selection and scored population to the report fingerprint, including the hashes of all five files. A dataset receipt alone cannot establish which inputs were scored. Only the controlled synthetic fixture may use a dataset receipt without a scoring receipt. Paired summaries span multiple views and reject single-view dataset receipts.
+
+The report receipt and path bind the repository, type, dataset commit, manifest hash, reference version, split, cohort digest, use, view and preprocessing digest. Existing reports without dataset pins retain their paths.
 
 ## Publish an existing release
 
