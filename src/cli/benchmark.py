@@ -2063,6 +2063,73 @@ def publish_mlflow_cohort_command(
         _publish_mlflow(projection, experiment_name)
 
 
+@benchmark.command("publish-hub-dataset")
+@click.option("--repo-id", required=True)
+@click.option("--release", type=click.Path(path_type=Path, file_okay=False), required=True)
+@click.option("--source-cache", type=click.Path(path_type=Path, file_okay=False), required=True)
+@click.option("--chart-cache", type=click.Path(path_type=Path, file_okay=False), required=True)
+@click.option("--timing-events", type=click.Path(path_type=Path, file_okay=False), required=True)
+@click.option("--dry-run", is_flag=True)
+def publish_hub_dataset_command(
+    repo_id, release, source_cache, chart_cache, timing_events, dry_run
+):
+    """Check capacity and publish one existing private excerpt release."""
+    from httpx import HTTPError
+
+    from src.benchmark.hub_dataset import Inputs, measure_storage, publish
+
+    def preflight(plan):
+        click.echo(canonical_json_bytes(plan).decode(), err=not dry_run)
+
+    try:
+        result = publish(
+            Inputs(release, source_cache, chart_cache, timing_events),
+            repo_id=repo_id,
+            usage=measure_storage(repo_id.split("/")[0]),
+            report=preflight,
+            dry_run=dry_run,
+        )
+        if not dry_run:
+            click.echo(result.content().decode(), nl=False)
+    except HTTPError as exc:
+        raise click.ClickException("Hub request failed. Check private dataset access.") from exc
+    except (OSError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
+@benchmark.command("fetch-hub-dataset")
+@click.option("--receipt", type=click.Path(path_type=Path, dir_okay=False), required=True)
+@click.option("--output-dir", type=click.Path(path_type=Path, file_okay=False), required=True)
+@click.option("--split", type=click.Choice(("train", "development", "validation")), required=True)
+@click.option("--view", required=True)
+@click.option("--role", type=click.Choice(("chart", "training", "benchmark")), required=True)
+@click.option("--source-sha256", multiple=True, help="Repeat for an exact cohort in this split.")
+def fetch_hub_dataset_command(receipt, output_dir, split, view, role, source_sha256):
+    """Restore verified inputs and materialize eligible training or benchmark clips."""
+    from httpx import HTTPError
+
+    from src.benchmark.artifact_io import publish_immutable_file
+    from src.benchmark.backend_identity import strict_json_loads
+    from src.benchmark.hub_dataset import DatasetPin, fetch
+
+    try:
+        pin = DatasetPin.model_validate(strict_json_loads(receipt.read_bytes()))
+        selected = fetch(
+            pin, output_dir, split=split, role=role, view=view, sources=source_sha256 or None
+        )
+        if role != "chart":
+            for clip in selected.examples:
+                selected.release.materialize(
+                    clip.example_id, output_dir / "clips" / clip.example_id, view=view
+                )
+        publish_immutable_file(output_dir / "dataset-use.json", selected.identity.content())
+        click.echo(canonical_json_bytes(selected.receipt()).decode())
+    except HTTPError as exc:
+        raise click.ClickException("Hub request failed. Check private dataset access.") from exc
+    except (OSError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
 @benchmark.command("publish-hub-report")
 @click.option(
     "--repo-id", required=True, help="Existing private Hub Dataset repository (owner/repo)."
@@ -2071,16 +2138,30 @@ def publish_mlflow_cohort_command(
 @click.option("--kind", type=click.Choice(("synthetic", "cohort", "paired-summary")), required=True)
 @click.option("--scope", type=click.Choice(_MLFLOW_SCOPE_CHOICES), required=True)
 @click.option("--provenance", type=click.Path(path_type=Path, dir_okay=False))
+@click.option("--dataset-use", type=click.Path(path_type=Path, dir_okay=False))
 def publish_hub_report_command(
-    repo_id: str, reports: Path, kind: str, scope: str, provenance: Path | None
+    repo_id: str,
+    reports: Path,
+    kind: str,
+    scope: str,
+    provenance: Path | None,
+    dataset_use: Path | None,
 ) -> None:
     """Publish canonical report evidence and print its exact Hub receipt."""
     from src.benchmark.backend_identity import strict_json_loads
+    from src.benchmark.dataset_identity import DatasetUse
     from src.benchmark.hub_reports import build_report_bundle, publish_report
 
     try:
         source = strict_json_loads(provenance.read_bytes()) if provenance else None
-        bundle = build_report_bundle(reports, kind=kind, scope=scope, provenance=source)
+        dataset = (
+            DatasetUse.model_validate(strict_json_loads(dataset_use.read_bytes()))
+            if dataset_use
+            else None
+        )
+        bundle = build_report_bundle(
+            reports, kind=kind, scope=scope, provenance=source, dataset=dataset
+        )
         receipt = publish_report(bundle, repo_id=repo_id)
     except (OSError, ValueError) as error:
         raise click.ClickException(str(error)) from error
