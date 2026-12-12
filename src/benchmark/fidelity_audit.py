@@ -159,22 +159,31 @@ def _inspect(row, source_row, mapping, cache_dir, private, stems, items, predict
     row["duration_ms"] = round(source.duration_sec * 1000)
     if mapping is None:
         return
+    mix_path = private / f"{sid}.wav"
+
+    def discard_mix(reason):
+        row["unavailable"].append(reason)
+        try:
+            mix_path.unlink(missing_ok=True)
+        except OSError:
+            row["unavailable"].append("mix_cleanup_failed")
+
     try:
         mix = materialize_full_mix_audio(
             source,
-            private / f"{sid}.wav",
+            mix_path,
             input_root=private,
             input_view_id=FULL_MIX_INPUT_VIEW_ID,
             max_input_audio_frames=None,
         )
         samples, rate = sf.read(mix.path, dtype="float32")
-    except (RuntimeError, ValueError):
-        row["unavailable"].append("source_decode_failed")
+    except (OSError, RuntimeError, ValueError, sf.SoundFileError):
+        discard_mix("source_decode_failed")
         return
     try:
         findings = inspect_source(samples, rate, events)
     except ValueError:
-        row["unavailable"].append("source_analysis_failed")
+        discard_mix("source_analysis_failed")
         return
     row.update(findings, mix_sha256=mix.input_audio_sha256)
     views = [mix]
@@ -193,7 +202,7 @@ def _inspect(row, source_row, mapping, cache_dir, private, stems, items, predict
             )
             views.append(stem)
             row.update(stem_sha256=stem.input_audio_sha256, stem_view=stem.input_view_id)
-        except (ValueError, OSError):
+        except (OSError, RuntimeError, ValueError):
             row["unavailable"].append("stem_missing_or_unverified")
     if items is not None:
         try:

@@ -365,8 +365,13 @@
       stopAt = audioTime(range.end_ms);
       mix.play();
     };
+    mix.onseeking = () => {
+      // Preserve the replay button's own seek to the start of the window.
+      if (stopAt !== null && Math.abs(mix.currentTime * 1000 - audioTime(range.start_ms)) > 1)
+        stopAt = null;
+    };
     mix.ontimeupdate = () => {
-      if (stopAt !== null && mix.currentTime * 1000 >= stopAt) {
+      if (!mix.seeking && stopAt !== null && mix.currentTime * 1000 >= stopAt) {
         mix.pause();
         stopAt = null;
       }

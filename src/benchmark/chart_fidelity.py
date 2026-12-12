@@ -70,8 +70,11 @@ def _match_attacks(chart, onsets, tolerance_ms, lag):
 
 def _window(start, end, chart, onsets):
     """Search ±300 ms. Refuse periodic aliases and weak peaks."""
+    max_lag = 300
+    tolerance = 35
+    margin = max_lag + tolerance
     times = np.array([t for t in chart if start <= t < end])
-    peaks = np.array([t for t in onsets if start - 300 <= t < end + 300])
+    peaks = np.array([t for t in onsets if start - margin <= t < end + margin])
     row = dict(
         start_ms=start,
         end_ms=end,
@@ -83,24 +86,24 @@ def _window(start, end, chart, onsets):
     )
     if len(times) < 5 or len(peaks) < 5:
         return row
-    shifts = np.arange(-300, 301, 5)
+    shifts = np.arange(-max_lag, max_lag + 1, 5)
     shifted = times[:, None] + shifts
     idx = np.searchsorted(peaks, shifted)
     distance = np.minimum(
         abs(shifted - peaks[np.maximum(0, idx - 1)]),
         abs(shifted - peaks[np.minimum(idx, len(peaks) - 1)]),
     )
-    support = np.maximum(0, 1 - distance / 35).mean(axis=0)
+    support = np.maximum(0, 1 - distance / tolerance).mean(axis=0)
     best = int(np.argmax(support))
     lag = int(shifts[best])
     rival = max(support[abs(shifts - lag) >= 45])
     row.update(
         support=round(float(support[best]), 4), margin=round(float(support[best] - rival), 4)
     )
-    if support[best] < 0.45 or support[best] - rival < 0.10 or abs(lag) == 300:
+    if support[best] < 0.45 or support[best] - rival < 0.10 or abs(lag) == max_lag:
         row.update(state="ambiguous", disposition="questionable")
         return row
-    matches = _match_attacks(times.tolist(), peaks.tolist(), 35, lag)
+    matches = _match_attacks(times.tolist(), peaks.tolist(), tolerance, lag)
     if len(matches) < max(5, len(times) * 0.55):
         return row
     offsets = [onset - attack for attack, onset in matches]
@@ -181,17 +184,20 @@ def _hit_proposals(chart, onsets, timing, duration):
 
     # Match before filtering: a real pair can straddle a window boundary.
     # Apply the comparison mask in chart time, then report original timestamps.
-    attacks = [t for t in chart if _observable(t, lag, duration)]
+    # A shifted attack just beyond the recording may explain a nearby onset,
+    # but its absence cannot be verified and must not affect coverage.
+    attacks = [t for t in chart if 0 <= t < duration]
     pairs = _match_attacks(attacks, onsets, 50, lag)
+    comparable = [t for t in attacks if _observable(t, lag, duration) and supported(t)]
     matched_attacks = {t for t, _ in pairs}
     matched_onsets = {t for _, t in pairs}
     missing = [t for t in onsets if t not in matched_onsets and supported(t - lag)]
-    extra = [t for t in attacks if t not in matched_attacks and supported(t)]
+    extra = [t for t in comparable if t not in matched_attacks]
     if missing:
         yield dict(reason="suspected_missing_hits", audio_ms=missing)
     if extra:
         yield dict(reason="suspected_extra_hits", chart_ms=extra)
-    if len(missing) + len(extra) > 0.25 * sum(supported(t) for t in attacks):
+    if len(missing) + len(extra) > 0.25 * len(comparable):
         yield dict(reason="check_gameplay_arrangement")
 
 
