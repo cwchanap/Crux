@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import MappingProxyType
@@ -17,6 +17,7 @@ from src.benchmark.backend_identity import (
     canonical_json_bytes,
     require_sha256,
     sha256_hex,
+    strict_json_loads,
 )
 from src.benchmark.dataset_identity import DatasetUse
 from src.benchmark.mlflow_export import REPORT_ARTIFACT_NAMES
@@ -60,6 +61,7 @@ class ReportBundle:
     files: Mapping[str, bytes]
     fingerprint: str
     manifest_bytes: bytes
+    scored_fingerprint: str | None = None
 
 
 @dataclass(frozen=True)
@@ -206,8 +208,26 @@ def _build_bundle(
         provenance = _read_provenance(provenance)
         identity = _report_identity(files, kind)
         if dataset is not None:
-            if identity.get("input_view_id", dataset.view) != dataset.view:
+            if kind == "paired-summary":
+                raise HubReportError("paired-summary cannot use a single-view dataset receipt")
+            if identity["input_view_id"] != dataset.view:
                 raise HubReportError("report and dataset views differ")
+            if kind == "cohort" and (
+                dataset.split != "development"
+                or dataset.role != "chart"
+                or sha256_hex(b"[]") in (dataset.cohort_sha256, dataset.preprocessing_sha256)
+            ):
+                raise HubReportError(
+                    "verified replay requires a nonempty development chart selection"
+                )
+            if kind == "synthetic" and (
+                identity["cohort_id"] != "hpa1061-synthetic-cohort-v1"
+                or identity["reference_manifest_sha256"]
+                != sha256_hex(b"HPA-1061 synthetic reference manifest")
+            ):
+                raise HubReportError(
+                    "dataset-backed synthetic reports require the controlled fixture"
+                )
             identity.update(dataset.fields())
         payload = _manifest_payload(kind, scope, identity, provenance, _file_digests(files))
         fingerprint = sha256_hex(canonical_json_bytes(payload))
@@ -227,7 +247,7 @@ def _build_bundle(
         raise HubReportError(f"invalid canonical report evidence: {error}") from error
 
 
-def build_report_bundle(
+def _stage_report_bundle(
     report_dir: Path,
     *,
     kind: str,
@@ -250,6 +270,46 @@ def build_report_bundle(
         if size > _MAX_BUNDLE_BYTES:
             raise HubReportError("report bundle exceeds the size limit")
     return _build_bundle(kind, scope, provenance, files, dataset)
+
+
+def build_report_bundle(
+    report_dir: Path,
+    *,
+    kind: str,
+    scope: str,
+    provenance: Mapping[str, str] | None = None,
+    dataset: DatasetUse | None = None,
+    scoring_receipt: Path | None = None,
+) -> ReportBundle:
+    """Bind real dataset-backed publications to the trusted scoring replay."""
+    bundle = _stage_report_bundle(
+        report_dir, kind=kind, scope=scope, provenance=provenance, dataset=dataset
+    )
+    if dataset is None or kind != "cohort":
+        if scoring_receipt is not None:
+            raise HubReportError("scoring receipt requires a dataset-backed cohort")
+        return bundle
+
+    # Only the scoring replay can attest to the inputs. Its fingerprint covers
+    # the complete selection, report identity, scope, provenance and file hashes.
+    if scoring_receipt is None:
+        raise HubReportError("dataset-backed cohorts require a scoring receipt (--scoring-receipt)")
+    evidence = strict_json_loads(_read_report_file(scoring_receipt))
+    selection = evidence.get("development") if isinstance(evidence, dict) else None
+    scoring = evidence.get("scoring") if isinstance(evidence, dict) else None
+    population = strict_json_loads(bundle.files["summary.json"])["population"]
+    if (
+        not isinstance(selection, dict)
+        or not isinstance(scoring, dict)
+        or scoring.get("population") != population
+        or selection.get("recordings") != population["total_count"]
+        or selection.get("identity") != dataset.model_dump()
+        or type(selection.get("recordings")) is not int
+        or selection["recordings"] <= 0
+        or evidence.get("report_fingerprint") != bundle.fingerprint
+    ):
+        raise HubReportError("scoring receipt disagrees with the dataset or report")
+    return replace(bundle, scored_fingerprint=bundle.fingerprint)
 
 
 def _hub():
@@ -440,13 +500,17 @@ def _existing_receipt(
 def publish_report(bundle: ReportBundle, *, repo_id: str) -> HubReportReceipt:
     """Commit a validated bundle once and verify its immutable revision before returning."""
     _check_repo_id(repo_id)
+    scored_fingerprint = bundle.scored_fingerprint
+    dataset = DatasetUse.from_identity(bundle.identity)
     bundle = _build_bundle(
         bundle.kind,
         bundle.scope,
         bundle.provenance,
         bundle.files,
-        DatasetUse.from_identity(bundle.identity),
+        dataset,
     )
+    if bundle.kind == "cohort" and dataset is not None and scored_fingerprint != bundle.fingerprint:
+        raise HubReportError("missing or mismatched scoring receipt for cohort publication")
     try:
         api, add_file = _hub()
         for _ in range(_MAX_ATTEMPTS):

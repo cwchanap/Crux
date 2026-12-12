@@ -2141,6 +2141,11 @@ def fetch_hub_dataset_command(receipt, output_dir, split, view, role, source_sha
 @click.option("--scope", type=click.Choice(_MLFLOW_SCOPE_CHOICES), required=True)
 @click.option("--provenance", type=click.Path(path_type=Path, dir_okay=False))
 @click.option("--dataset-use", type=click.Path(path_type=Path, dir_okay=False))
+@click.option(
+    "--scoring-receipt",
+    type=click.Path(path_type=Path, dir_okay=False),
+    help="Verified replay JSON for a dataset-backed cohort.",
+)
 def publish_hub_report_command(
     repo_id: str,
     reports: Path,
@@ -2148,6 +2153,7 @@ def publish_hub_report_command(
     scope: str,
     provenance: Path | None,
     dataset_use: Path | None,
+    scoring_receipt: Path | None,
 ) -> None:
     """Publish canonical report evidence and print its exact Hub receipt."""
     from src.benchmark.backend_identity import strict_json_loads
@@ -2162,7 +2168,12 @@ def publish_hub_report_command(
             else None
         )
         bundle = build_report_bundle(
-            reports, kind=kind, scope=scope, provenance=source, dataset=dataset
+            reports,
+            kind=kind,
+            scope=scope,
+            provenance=source,
+            dataset=dataset,
+            scoring_receipt=scoring_receipt,
         )
         receipt = publish_report(bundle, repo_id=repo_id)
     except (OSError, ValueError) as error:

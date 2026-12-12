@@ -495,6 +495,14 @@ def test_paired_summary_preserves_populations_and_uses_the_canonical_validator(h
     with staged_summary_snapshot(*evidence) as stage:
         projection = build_stem_pilot_projection(stage)
         bundle = build_report_bundle(stage, kind="paired-summary", scope="pilot")
+        from src.benchmark.dataset_identity import DatasetUse
+
+        verified = Path("artifacts/benchmark/hpa-1056/verified.json")
+        use = DatasetUse.model_validate(
+            strict_json_loads(verified.read_bytes())["development"]["identity"]
+        )
+        with pytest.raises(HubReportError, match="paired-summary"):
+            build_report_bundle(stage, kind="paired-summary", scope="pilot", dataset=use)
         assert bundle.identity["comparison_id"] == projection.tags["crux.comparison_id"]
         restored = verify_report(publish_report(bundle, repo_id=_REPO))
         assert restored.files == bundle.files
