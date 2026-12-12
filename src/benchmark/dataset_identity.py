@@ -15,12 +15,10 @@ class DatasetPin(Record):
     reference_version: Literal["crux.excerpts/v1"] = "crux.excerpts/v1"
 
 
-class DatasetUse(DatasetPin):
+class DatasetRequest(Record):
     split: Split
-    cohort_sha256: Digest
     role: Literal["chart", "benchmark", "training"]
     view: Text
-    preprocessing_sha256: Digest
 
     @model_validator(mode="after")
     def check_role(self):
@@ -29,6 +27,11 @@ class DatasetUse(DatasetPin):
         if self.role == "benchmark" and self.split not in ("development", "validation"):
             raise ValueError("only development and validation can be benchmarked")
         return self
+
+
+class DatasetUse(DatasetPin, DatasetRequest):
+    cohort_sha256: Digest
+    preprocessing_sha256: Digest
 
     def fields(self):
         return {"dataset_" + key: value for key, value in self.model_dump().items()}

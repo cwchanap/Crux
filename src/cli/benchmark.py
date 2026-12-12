@@ -2076,12 +2076,14 @@ def publish_hub_dataset_command(
     """Check capacity and publish one existing private excerpt release."""
     from httpx import HTTPError
 
+    from src.benchmark import hub_reports
     from src.benchmark.hub_dataset import Inputs, measure_storage, publish
 
     def preflight(plan):
         click.echo(canonical_json_bytes(plan).decode(), err=not dry_run)
 
     try:
+        hub_reports._check_repo_id(repo_id)
         result = publish(
             Inputs(release, source_cache, chart_cache, timing_events),
             repo_id=repo_id,

@@ -128,6 +128,8 @@ def test_targeted_chart_empty_and_corrupt(tmp_path, hub):
         )
 
     assert get("validation", "benchmark").outcome == "insufficient_clean_data"
+    with pytest.raises(ValueError, match="view"):
+        get("validation", "benchmark", view="typo")
     assert len(get().recordings) == 1
     with pytest.raises(ValueError):
         get(sources=["d" * 64])
@@ -184,7 +186,33 @@ def test_dataset_revision_scopes_reports(tmp_path, hub):
         )
         return hub_reports.publish_report(bundle, repo_id=_REPO)
 
+    import json
+
+    from click.testing import CliRunner
+
+    from src.cli.benchmark import benchmark
+
+    path = tmp_path / "dataset-use.json"
+    path.write_bytes(use.content())
+    result = CliRunner().invoke(
+        benchmark,
+        [
+            "publish-hub-report",
+            "--repo-id",
+            _REPO,
+            "--reports",
+            str(tmp_path / "report"),
+            "--kind",
+            "synthetic",
+            "--scope",
+            "pilot",
+            "--dataset-use",
+            str(path),
+        ],
+    )
+    assert result.exit_code == 0, result.output
     a = publish(use)
+    assert json.loads(result.stdout)["fingerprint"] == a.fingerprint
     b = publish(use.model_copy(update={"commit_sha": "f" * 40}))
     assert a.path != b.path and a.fingerprint != b.fingerprint
     assert a == publish(use)
@@ -219,6 +247,10 @@ def test_cli_preflight_and_train(tmp_path, hub, monkeypatch):
         "--timing-events",
         str(bundle.timing_events),
     ]
+    with monkeypatch.context() as patch:
+        patch.setattr(ds, "measure_storage", lambda _: pytest.fail("unexpected storage scan"))
+        invalid = runner.invoke(benchmark, [*args[:2], "owner/a/b", *args[3:]])
+        assert invalid.exit_code == 1 and "owner/repo" in invalid.output
     plan = runner.invoke(benchmark, args + ["--dry-run"])
     assert plan.exit_code == 0, plan.output
     assert json.loads(plan.stdout)["new_bytes"] > 0 and not hub.added
@@ -362,3 +394,109 @@ def test_report_requires_matching_view_and_reserved_data_never_loads(tmp_path, h
         ce.load(inputs.release, view="missing")
     with pytest.raises(ValueError, match="source"):
         ce.load(inputs.release, sources={"f" * 64})
+
+
+def test_forbidden_request_never_contacts_hub(tmp_path, hub, monkeypatch):
+    pin = upload(fixture(tmp_path / "fixture", 1))
+    monkeypatch.setattr(hub_reports, "_hub", lambda: pytest.fail("unexpected Hub access"))
+    for split, role in [("test", "chart"), ("development", "training"), ("train", "benchmark")]:
+        with pytest.raises(ValueError, match="reserved|benchmark"):
+            ds.fetch(pin, tmp_path / "bad", split=split, role=role, view="missing", sources=[])
+
+
+def test_replay_requires_manifest_commit(tmp_path, hub, monkeypatch):
+    inputs = fixture(tmp_path / "fixture", 1)
+    upload(inputs)
+    tree = hub.list_repo_tree(_REPO, repo_type="dataset", revision=hub.head)
+    for item in tree:
+        item.last_commit = None
+    monkeypatch.setattr(hub, "list_repo_tree", lambda *args, **kwargs: tree)
+    with pytest.raises(ValueError, match="commit"):
+        upload(inputs)
+
+
+def test_benchmark_restores_labels_before_audio(tmp_path, hub):
+    inputs = fixture(tmp_path / "fixture", 1)
+    pin = upload(inputs)
+    hub.downloads.clear()
+    result = ds.fetch(pin, tmp_path / "scored", split="development", role="benchmark", view=MIX)
+    (row,) = result.recordings
+    assert len(result.examples) == 1
+    assert [name for _, name in hub.downloads] == [
+        ds._manifest(pin.manifest_sha256),
+        ds._object(row.reference_sha256),
+        ds._object(row.views[0].sha256),
+    ]
+
+
+def test_quiet_core_skips_benchmark_audio(tmp_path, hub):
+    inputs = fixture(tmp_path / "fixture", 1)
+    manifest = ds.ce.load(inputs.release).manifest
+    row = next(r for r in manifest.recordings if r.split == "development")
+    row.decisions[0].core_start_ms = 1  # The only hit is at zero, in the context.
+    data = manifest.content()
+    new = inputs.release.parent / sha256(data).hexdigest()
+    shutil.copytree(inputs.release, new)
+    (new / "manifest.json").write_bytes(data)
+    pin = upload(replace(inputs, release=new))
+    hub.downloads.clear()
+    args = dict(split="development", role="benchmark", view=MIX)
+    restored = ds.fetch(pin, tmp_path / "quiet", **args)
+    assert restored.receipt()["recordings"] == 0 and not restored.examples
+    assert (
+        restored.identity.cohort_sha256
+        == restored.identity.preprocessing_sha256
+        == sha256(b"[]").hexdigest()
+    )
+    assert len(hub.downloads) == 2
+    assert not (tmp_path / "quiet" / "audio").exists()
+    with pytest.raises(ValueError, match="cohort"):
+        ds.fetch(pin, tmp_path / "explicit", sources=[row.source_sha256], **args)
+
+
+def test_dataset_cli_errors(tmp_path, hub, monkeypatch):
+    from click.testing import CliRunner
+    from httpx import HTTPError
+
+    from src.cli.benchmark import benchmark
+
+    receipt = tmp_path / "pin.json"
+    receipt.write_bytes(upload(fixture(tmp_path / "fixture", 1)).content())
+    fetch = [
+        "fetch-hub-dataset",
+        "--receipt",
+        str(receipt),
+        "--output-dir",
+        str(tmp_path / "out"),
+        "--split",
+        "development",
+        "--role",
+        "chart",
+        "--view",
+        MIX,
+    ]
+    publish = [
+        "publish-hub-dataset",
+        "--repo-id",
+        _REPO,
+        "--release",
+        ".",
+        "--source-cache",
+        ".",
+        "--chart-cache",
+        ".",
+        "--timing-events",
+        ".",
+    ]
+    runner = CliRunner()
+    bad = runner.invoke(benchmark, [*fetch[:-1], "missing"])
+    assert bad.exit_code == 1 and "requested view is absent" in bad.output
+
+    def fail():
+        raise HTTPError("private details")
+
+    monkeypatch.setattr(hub_reports, "_hub", fail)
+    for args in (fetch, publish):
+        result = runner.invoke(benchmark, args)
+        assert result.exit_code == 1 and "Hub request failed" in result.output
+        assert "private details" not in result.output
