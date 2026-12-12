@@ -2,9 +2,46 @@
 
 Use this screen to prioritize listening and mark candidate ranges for later annotation. All 30 candidates retain their historical rank and eligibility. The audit writes a new directory and leaves the charts, reviewed-subset ledger, references, predictions and scores untouched.
 
-## Evidence so far
+## Managed Colab findings
 
-The December 11, 2026 input check verified both manifest digests, reconstructed 87,892 common events from 30 hash-checked chart event files and matched the source cache index to the 30 original recordings using Drive SHA-256 metadata. The retained HTDemucs manifest and MuScriptor run snapshot agreed on all 30 input digests. These checks establish lineage only. The managed acoustic run and listening review remain pending.
+**All 30 recordings need listening review.** The audit measured 7,836.336 seconds of original audio. Every recording had ambiguous timing across the song. The screen could not establish a reliable shift or drift estimate for any candidate. All 360 windows and 56,962 distinct chart attacks were skipped for hit comparison. Missing and extra hits therefore remain unassessed.
+
+Only eight windows yielded a local lag. Another 38 had insufficient evidence and 314 had ambiguous timing. Of those 314, 290 fell below the 45% support threshold. The other 24 failed to beat a competing lag by ten percentage points. Twenty-five songs had no measured windows, four had one each and one had four. None met the criteria for a stable lag.
+
+Start with the eight ranges in `verification/listening-starts.md` in the private archive. Compare the original mix with the chart there and in distant sections of the same song. Check the recording revision if the alignment changes. All 30 songs carry the `check_audio_revision` flag. A reviewer still needs to determine whether the recording or chart differs. Instrument identity and completeness remain unverified. No chart, rank, eligibility decision or historical score changed.
+
+### Coverage
+
+All 30 original recordings matched their SHA-256 digests. Each had a verified HTDemucs stem and saved MuScriptor predictions. The charts contain 87,892 class events. Simultaneous lanes count as one attack for timing.
+
+| Density | Songs | Seconds | Questionable |
+| --- | ---: | ---: | ---: |
+| Low | 10 | 2,455.660 | 10 |
+| Medium | 10 | 2,627.316 | 10 |
+| High | 10 | 2,753.360 | 10 |
+| Total | 30 | 7,836.336 | 30 |
+
+| Drum class | Songs | Seconds | Chart events |
+| --- | ---: | ---: | ---: |
+| Kick | 30 | 7,836.336 | 39,504 |
+| Snare | 30 | 7,836.336 | 17,659 |
+| Hi-hat | 30 | 7,836.336 | 14,776 |
+| Tom | 30 | 7,836.336 | 5,426 |
+| Ride | 27 | 7,218.771 | 5,361 |
+| Crash | 30 | 7,836.336 | 5,166 |
+
+Class durations overlap because each class counts the full duration of every recording containing it.
+
+### Evidence
+
+Two runs on a managed Colab CPU at [`51355c8`](https://github.com/cwchanap/Crux/commit/51355c800a1f13ff5faa645b45927f4bedad6a52) produced byte-identical output trees. Chromium checked the rendered report against the private JSON for all 30 candidates, 360 windows, 185,057 event lines and 12 coverage rows. The browser check also exercised mix and stem playback in one window and captured desktop and mobile screenshots.
+
+- [Aggregate JSON](../../artifacts/benchmark/hpa-1054/summary.json) · SHA-256 `804ecef17dc8342493bba188278034e37579ec9297471e7863a37d543d4366b8`
+- [Private evidence archive](https://drive.google.com/file/d/1Q-BD2NHqwn7vR_BspOEPbc3wzN71aSAh/view) · SHA-256 `f5721576b49d454d3a776d87ec5b863b3a57ecb81f97564609c66df733837af5`
+
+Verify the archive digest, extract it and run `sha256sum -c SHA256SUMS` from the extracted directory. Open `audit/private/index.html` with the WAV files alongside it. The `verification` directory includes the screenshots, browser checks and window counts.
+
+### Synthetic check
 
 The two-record synthetic CLI fixture measured 94 ms for a 95 ms delayed audio signal after resampling. All four windows agreed. The report flagged the deliberately omitted attack at chart time 0.620 s and the additional audio attack near 1.495 s. Chromium checks compared the window labels, attack counts, coverage table and prediction timestamp with the private JSON and exercised playback.
 
