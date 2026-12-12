@@ -12,7 +12,7 @@ from src.benchmark import clean_excerpts as ce
 from src.benchmark import hub_reports
 from src.benchmark.artifact_io import publish_immutable_file, read_regular_file_no_follow
 from src.benchmark.backend_identity import canonical_json_bytes, sha256_hex
-from src.benchmark.dataset_identity import DatasetPin, DatasetUse
+from src.benchmark.dataset_identity import DatasetPin, DatasetRequest, DatasetUse
 from src.benchmark.recording_groups import Record, Text
 from src.benchmark.reference_timing import read_reference_events
 
@@ -205,7 +205,10 @@ def publish(
         return plan
     path = _manifest(digest)
     if path in tree:
-        revision = tree[path].last_commit.oid
+        last_commit = tree[path].last_commit
+        if not last_commit or not last_commit.oid:
+            raise ValueError("missing manifest commit metadata")
+        revision = last_commit.oid
     else:
         if "README.md" in tree:
             existing = Path(
@@ -229,11 +232,16 @@ def publish(
 
 def fetch(pin: DatasetPin, root: Path, *, split, view, role, sources=None, cache_dir=None):
     """Fetch a single selection. An explicit cohort must match in full."""
+    request = DatasetRequest(split=split, role=role, view=view)
     pin = DatasetPin.model_validate(pin.model_dump())
     api, _ = hub_reports._hub()
     _private(api, pin.repo_id, pin.commit_sha)
     raw = _checked(api, pin, _manifest(pin.manifest_sha256), pin.manifest_sha256, cache_dir)
     manifest = ce.read_manifest(raw, expected_id=pin.manifest_sha256)
+    if manifest.recordings and not any(
+        v.view == view for r in manifest.recordings for v in r.views
+    ):
+        raise ValueError("requested view is absent")
     rows = [
         r
         for r in manifest.recordings
@@ -247,17 +255,31 @@ def fetch(pin: DatasetPin, root: Path, *, split, view, role, sources=None, cache
             )
         )
     ]
-    keys = [r.source_sha256 for r in rows]
-    if sources is not None and (sorted(keys) != sorted(sources) or not keys):
+    if sources is not None and (
+        not rows or sorted(r.source_sha256 for r in rows) != sorted(sources)
+    ):
         raise ValueError("requested cohort is missing or crosses splits")
+    # A complete core can contain only silence. Check labels before selecting audio.
+    references = {}
+    if role == "benchmark":
+        eligible = []
+        for row in rows:
+            digest = row.reference_sha256
+            if digest not in references:
+                references[digest] = _checked(api, pin, _object(digest), digest, cache_dir)
+            events = ce.parse_labels(references[digest])
+            if any("benchmark" in ce.allowed_uses(row, d, events) for d in row.decisions):
+                eligible.append(row)
+        if sources is not None and len(eligible) != len(rows):
+            raise ValueError("requested cohort includes ineligible benchmark recordings")
+        rows = eligible
+    keys = [r.source_sha256 for r in rows]
     views = [v for row in rows for v in row.views if v.view == view]
     if len(views) != len(rows):
         raise ValueError("requested view is absent")
     identity = DatasetUse(
         **pin.model_dump(),
-        split=split,
-        role=role,
-        view=view,
+        **request.model_dump(),
         cohort_sha256=sha256_hex(canonical_json_bytes(keys)),
         preprocessing_sha256=sha256_hex(canonical_json_bytes([v.model_dump() for v in views])),
     )
@@ -275,7 +297,9 @@ def fetch(pin: DatasetPin, root: Path, *, split, view, role, sources=None, cache
 
     def restore(item):
         digest, paths = item
-        data = _checked(api, pin, _object(digest), digest, cache_dir)
+        data = references.get(digest)
+        if data is None:
+            data = _checked(api, pin, _object(digest), digest, cache_dir)
         for path in paths:
             publish_immutable_file(path, data)
 

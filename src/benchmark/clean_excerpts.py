@@ -195,7 +195,7 @@ def duration(decisions):
     return sum(b - a for a, b in spans(decisions))
 
 
-def _uses(row, decision, events):
+def allowed_uses(row, decision, events):
     uses = ["chart"]
     if decision.quality == "complete":
         if row.split == "train":
@@ -245,7 +245,7 @@ class Release:
                         recording_group_id=r.recording_group_id,
                         split=r.split,
                         views=r.views,
-                        allowed_use=_uses(r, d, events[r.source_sha256]),
+                        allowed_use=allowed_uses(r, d, events[r.source_sha256]),
                     )
                 )
 
@@ -367,6 +367,10 @@ def read_manifest(raw, *, expected_id=None):
     return manifest
 
 
+def parse_labels(data):
+    return [Label.model_validate(strict_json_loads(line)) for line in data.splitlines()]
+
+
 def load(root, *, expected_id=None, sources=None, view=None):
     raw = read_regular_file_no_follow(root / "manifest.json")
     manifest = read_manifest(raw, expected_id=expected_id)
@@ -385,9 +389,7 @@ def load(root, *, expected_id=None, sources=None, view=None):
         for stored in row.views:
             _wav(root, stored)
         data = _read(root / "events" / (row.reference_sha256 + ".jsonl"), row.reference_sha256)
-        events[row.source_sha256] = [
-            Label.model_validate(strict_json_loads(line)) for line in data.splitlines()
-        ]
+        events[row.source_sha256] = parse_labels(data)
     if sources is not None and set(events) != set(sources):
         raise ValueError("requested source is absent")
     return Release(root, manifest, events, recordings=selected)
