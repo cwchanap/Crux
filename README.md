@@ -269,6 +269,7 @@ The drum transcription uses a simplified onset detection approach with:
 ## Development
 
 Use the [fixed30 chart fidelity audit](docs/benchmark/chart-fidelity.md) to inspect timing and possible chart omissions against the original recordings.
+Use the [clean excerpt workflow](docs/benchmark/clean-excerpts.md) for versioned references, recording splits and listening review.
 
 Benchmark reports can be published to an MLflow tracking server; see [docs/benchmark/mlflow.md](docs/benchmark/mlflow.md).
 
