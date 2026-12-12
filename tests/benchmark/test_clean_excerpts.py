@@ -65,7 +65,14 @@ def test_no_untouched_groups():
 
 
 def make_release(
-    tmp_path, *, split="development", label="kick", quality="complete", vocabulary=None
+    tmp_path,
+    *,
+    split="development",
+    label="kick",
+    quality="complete",
+    vocabulary=None,
+    mix_frames=88200,
+    stem_delta=0,
 ):
     import wave
 
@@ -74,9 +81,11 @@ def make_release(
 
     path = tmp_path / "control.json"
     wav = tmp_path / "source.wav"
-    with wave.open(str(wav), "wb") as file:
-        file.setparams((1, 2, 44100, 0, "NONE", ""))
-        file.writeframes(b"\x01\0" * 88200)
+    stem = tmp_path / "stem.wav"
+    for dest, frames in [(wav, mix_frames), (stem, mix_frames + stem_delta)]:
+        with wave.open(str(dest), "wb") as file:
+            file.setparams((1, 2, 44100, 0, "NONE", ""))
+            file.writeframes(b"\x01\0" * frames)
     source = digest("original")
     key = groups.group_id(source)
     control = groups.Control(
@@ -107,10 +116,54 @@ def make_release(
         decisions=rows,
         views=[
             dict(view=FULL_MIX_INPUT_VIEW_ID, path=wav),
-            dict(view=HTDEMUCS_INPUT_VIEW_ID, path=wav, separator_sha256=digest("separator")),
+            dict(view=HTDEMUCS_INPUT_VIEW_ID, path=stem, separator_sha256=digest("separator")),
         ],
     )
     return ce.build(tmp_path / "dataset", [rec], path, lineage=digest("fixture"))
+
+
+@pytest.mark.parametrize("delta", [1, 896])
+def test_stem_tail_stops_at_exact_mix_frame(tmp_path, delta):
+    from src.benchmark.clean_excerpts import load
+
+    # The last source frame falls just before the rounded 2000 ms endpoint.
+    r = make_release(tmp_path, mix_frames=88199, stem_delta=delta)
+    loaded = load(r.root, expected_id=r.release_id)
+    clip = loaded.rows[-1]
+    paths = [
+        loaded.materialize(clip.example_id, tmp_path / str(i), view=v.view)
+        for i, v in enumerate(clip.views)
+    ]
+    assert (paths[0] / "audio.wav").read_bytes() == (paths[1] / "audio.wav").read_bytes()
+    assert (paths[0] / "labels.json").read_bytes() == (paths[1] / "labels.json").read_bytes()
+    assert (paths[0] / "audio.wav").stat().st_size == 44 + 2 * (88199 - 39690)
+    assert [v.frame_count for v in clip.views] == [88199, 88199 + delta]
+
+
+@pytest.mark.parametrize("delta", [-1, 22051])
+def test_reject_short_or_excessive_stem(tmp_path, delta):
+    with pytest.raises(ValueError, match="duration"):
+        make_release(tmp_path, stem_delta=delta)
+
+
+def test_different_view_lengths_need_a_mix_clock(tmp_path):
+    from src.benchmark.clean_excerpts import Recording
+
+    r = make_release(tmp_path, stem_delta=896)
+    data = r.manifest.recordings[0].model_dump()
+    data["views"][0].update(view="second stem", separator_sha256=digest("another"))
+    with pytest.raises(ValueError, match="duration"):
+        Recording(**data)
+
+
+def test_reload_checks_stored_frame_count(tmp_path):
+    from src.benchmark.clean_excerpts import load
+
+    r = make_release(tmp_path)
+    r.manifest.recordings[0].views[1].frame_count += 1
+    (r.root / "manifest.json").write_bytes(r.manifest.content())
+    with pytest.raises(ValueError, match="frame count"):
+        load(r.root)
 
 
 def test_ingest_materialize_and_identity(tmp_path):

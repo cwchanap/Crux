@@ -12,10 +12,12 @@ from src.benchmark.artifact_io import publish_immutable_file, read_regular_file_
 from src.benchmark.backend_identity import canonical_json_bytes, sha256_hex, strict_json_loads
 from src.benchmark.input_view import FULL_MIX_INPUT_VIEW_ID, parse_canonical_wav
 from src.benchmark.recording_groups import Control, Digest, Record, Split, Text, read_control
+from src.benchmark.separators import STEM_MAX_DURATION_DELTA_RATIO, STEM_MAX_DURATION_DELTA_SECONDS
 from src.benchmark.taxonomy import CommonDrumClass
 
 CLASSES = get_args(CommonDrumClass)
 CONTEXT_MS = 100
+PCM_RATE = 44100  # Enforced by parse_canonical_wav for every stored view.
 SPLITS = get_args(Split)
 
 
@@ -65,6 +67,7 @@ class InputView(AudioView):
 
 class StoredView(AudioView):
     sha256: Digest
+    frame_count: int = Field(gt=0)
 
 
 class Provenance(Record):
@@ -109,6 +112,28 @@ class Recording(Provenance):
     reference_sha256: Digest
     recording_group_id: Digest
     split: Split
+
+    @property
+    def source_frames(self):
+        return next(
+            (v.frame_count for v in self.views if v.view == FULL_MIX_INPUT_VIEW_ID),
+            self.views[0].frame_count,
+        )
+
+    @model_validator(mode="after")
+    def validate_view_lengths(self):
+        frames = self.source_frames
+        if round(frames / PCM_RATE * 1000) != self.duration_ms:
+            raise ValueError("source duration mismatch")
+        # Verified separators can leave trailing samples. Never invent missing audio.
+        tail_limit = 0
+        if any(v.view == FULL_MIX_INPUT_VIEW_ID for v in self.views):
+            tail_limit = max(
+                PCM_RATE * STEM_MAX_DURATION_DELTA_SECONDS, frames * STEM_MAX_DURATION_DELTA_RATIO
+            )
+        if any(not 0 <= v.frame_count - frames <= tail_limit for v in self.views):
+            raise ValueError("derived view duration mismatch")
+        return self
 
 
 class Example(Decision):
@@ -189,11 +214,11 @@ def _read(path, digest):
     return data
 
 
-def _wav(root, view, duration_ms):
+def _wav(root, view):
     data = _read(root / "audio" / (view.sha256 + ".wav"), view.sha256)
     wav = parse_canonical_wav(data, None)
-    if round(wav.audio_frame_count * 1000 / wav.sample_rate) != duration_ms:
-        raise ValueError("duration mismatch")
+    if wav.audio_frame_count != view.frame_count:
+        raise ValueError("WAV frame count mismatch")
     return data
 
 
@@ -246,12 +271,12 @@ class Release:
             r for r in self.manifest.recordings if r.source_sha256 == example.source_sha256
         )
         selected = next(v for v in example.views if v.view == view)
-        data = _wav(self.root, selected, recording.duration_ms)
+        data = _wav(self.root, selected)
         audio = BytesIO()
         with wave.open(BytesIO(data), "rb") as src, wave.Wave_write(audio) as dst:
             rate = src.getframerate()
             first = (example.start_ms * rate + 999) // 1000
-            stop = (example.end_ms * rate + 999) // 1000
+            stop = min(recording.source_frames, (example.end_ms * rate + 999) // 1000)
             src.setpos(first)
             dst.setparams(src.getparams())
             dst.writeframes(src.readframes(stop - first))
@@ -341,7 +366,7 @@ def load(root, *, expected_id=None):
     events = {}
     for row in manifest.recordings:
         for view in row.views:
-            _wav(root, view, row.duration_ms)
+            _wav(root, view)
         data = _read(root / "events" / (row.reference_sha256 + ".jsonl"), row.reference_sha256)
         events[row.source_sha256] = [
             Label.model_validate(strict_json_loads(line)) for line in data.splitlines()
@@ -358,10 +383,17 @@ def build(parent, sources, control_path, *, lineage, excerpt_cap=8, budget_ms=24
         key = control.group(source.source_sha256)
         views = []
         for v in source.views:
-            digest = sha256_hex(read_regular_file_no_follow(v.path))
+            content = read_regular_file_no_follow(v.path)
+            digest = sha256_hex(content)
+            wav = parse_canonical_wav(content, None)
             files["audio/" + digest + ".wav"] = v.path
             views.append(
-                StoredView(view=v.view, sha256=digest, separator_sha256=v.separator_sha256)
+                StoredView(
+                    view=v.view,
+                    sha256=digest,
+                    separator_sha256=v.separator_sha256,
+                    frame_count=wav.audio_frame_count,
+                )
             )
         events = b"".join(
             canonical_json_bytes(
