@@ -8,6 +8,8 @@ The [pinned development release](https://huggingface.co/datasets/cwchanap/crux-d
 
 The fresh Cloud restore selected 150 objects plus the manifest for the development chart view. It downloaded exactly one drum stem, compressed source, original DTX, native timing file and derived label file per recording. It skipped all 30 full-mix WAVs. Repeating the restore used the same Hub cache. No R2 or Drive access is needed to consume this release.
 
+A fresh managed Colab CPU running Crux [7958137](https://github.com/cwchanap/Crux/commit/7958137aaa5f8d9f776c60bdfb687a05571a8504) restored both synthetic revisions and the same 150 development objects using only Hugging Face credentials. The aggregate receipt matched Cloud byte for byte (SHA-256 `56f70e837cf4ad138ee40dc3290204af03afe824864c0852c7191090bc55bec1`). All five regenerated report files matched the published sizes and hashes.
+
 The [verified private report](https://huggingface.co/datasets/cwchanap/crux-experiment-reports-hpa1061/tree/a676527fbca02f7a580d38cdd1b79b1da9169b2e) reproduced **0.774061 raw event-micro F1 at 50 ms** for MuScriptor on HTDemucs stems. This measures agreement with authored charts. All 30 development recordings scored against the pinned predictions. No inference ran and no test group was used. The verifier checked the current recording allocation against the frozen groups, reloaded the published report, and compared its fingerprint to the recomputed report.
 
 | Input | Private dataset revision | New files | New bytes | Result |
@@ -53,6 +55,8 @@ uv run --no-sync python -m src.cli.main benchmark publish-hub-dataset \
 Inspect the private file and capacity plan. Omit `--dry-run` to commit the missing files against the observed parent and verify all selected bytes from a fresh download. The pin goes to stdout only after verification. The plan goes to stderr. Reuse the original commit for an exact replay. Keep previous revisions and objects when issuing corrections. The Hub paths are `releases/<manifest-sha256>.json` and `objects/<sha256>.bin`. Normal Crux source decoding and the existing WAV materializer remain unchanged.
 
 ## Reproduce the experiment
+
+The [private Colab verification archive](https://drive.google.com/file/d/1nzexdaixKCE0d8_o2lTX5e92jOFjgobv/view) has SHA-256 `4ed76b7c6dc5d9c15ba3fa3c5ccaa048df5c600553487e9a873409dcfc047bc1`. It includes the matching receipts, file counts, browser checks and screenshots at 1120 and 390 pixels. Verify the ZIP and its contents using the same steps as for the Cloud archive below.
 
 The [private Cloud verification archive](https://drive.google.com/file/d/1XapqZ23YlwgFtKX6hyXy6W_v4XggjQ9w/view) has SHA-256 `ad2cce4579e351dbf2c005d92e5aab8ef61282c2d0ddad81cc7c070e69a8bad7`. Verify the ZIP before extraction and run `sha256sum -c SHA256SUMS` inside the extracted directory. It includes upload plans, pins, readback, the rendered review and desktop and mobile captures. The [aggregate verification](../../artifacts/benchmark/hpa-1056/verified.json) and [real report receipt](../../artifacts/benchmark/hpa-1056/report.json) are also available in Git.
 
