@@ -234,7 +234,7 @@ def inspect_source(samples, rate, events):
     plausible = (
         state == "consistent"
         and not outside
-        and all(w["disposition"] == "plausible_timing" for w in timing["windows"] if w["hits"] >= 5)
+        and all(w["disposition"] == "plausible_timing" for w in timing["windows"] if w["hits"] > 0)
     )
     counts = Counter(e.canonical_class for e in events)
     return dict(
