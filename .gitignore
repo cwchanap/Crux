@@ -23,5 +23,10 @@ runtime/separators/**/.separator-publish.lock
 .ruff_cache/
 .wrangler/
 
-# HPA-320 native-host evidence (generated per-job, not source-controlled)
-.github/hpa320-native-evidence/
+# Native-host evidence is generated per job, not source-controlled.
+.github/*-native-evidence/
+
+# Keep verification captures outside the source tree; artifacts/ is already ignored.
+/verification-output/
+/test-results/
+/playwright-report/
