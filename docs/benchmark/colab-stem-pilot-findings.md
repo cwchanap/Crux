@@ -125,7 +125,7 @@ Scope SHA-256 `e215d8070d38b325b66a6dbaccbfbbe291c965eb683e6922b4692574ef06f666`
 
 Managed Colab passed all 1,450 focused tests at the scientific revision, plus `ruff check .`, `ruff format --check src tests`, and `pylint --errors-only src`. The notebook with the Drive retry and final-cache changes passed a separate Ruff check. [Managed check log](../../artifacts/benchmark/hpa-319/september/colab-final/qa.log)
 
-[Original September scope](../../artifacts/benchmark/hpa-319/september/oaf-fixed-candidate-metrics/scope.json) · [Feasibility evidence](stem-pilot-colab.md#measured-task-0-feasibility-evidence) · [Drive interruption and restore](../../artifacts/benchmark/hpa-319/september/colab-integration/interrupt-restore.json) · [Six-cohort integration receipt](../../artifacts/benchmark/hpa-319/september/colab-integration/drive-integration-accepted.json) · [Completed GPU and CPU phases](../../artifacts/benchmark/hpa-319/september/colab-final/colab-phases.png)
+[Original September scope](../../artifacts/benchmark/hpa-319/september/oaf-fixed-candidate-metrics/scope.json) · [Feasibility evidence](stem-pilot-colab.md#measured-task-0-feasibility-evidence) · [Drive interruption and restore](../../artifacts/benchmark/hpa-319/september/colab-integration/interrupt-restore.json) · [Six-cohort integration receipt](../../artifacts/benchmark/hpa-319/september/colab-integration/drive-integration-accepted.json) · [Completed GPU and CPU phases](https://github.com/cwchanap/Crux/blob/d8fd6f4f9c3731d061665c90373072f981e6b9ce/artifacts/benchmark/hpa-319/september/colab-final/colab-phases.png)
 
 ## DagsHub publication
 
@@ -143,4 +143,4 @@ Experiment ID `0`. The notebook measured 694.803 seconds from the start of the f
 | MuScriptor · HTDemucs | [a564606fe52f4c35b65ba413b12203f1](<https://dagshub.com/cwchanap/Crux.mlflow/#/experiments/0/runs/a564606fe52f4c35b65ba413b12203f1>) |
 | Paired summary | [79db6a07a5904b7e841857085700859f](<https://dagshub.com/cwchanap/Crux.mlflow/#/experiments/0/runs/79db6a07a5904b7e841857085700859f>) |
 
-[DagsHub cohort capture](<../../artifacts/benchmark/hpa-319/september/colab-final/dagshub-runs.jpg>) · [DagsHub comparison capture](<../../artifacts/benchmark/hpa-319/september/colab-final/dagshub-summary.jpg>)
+[DagsHub cohort capture](<https://github.com/cwchanap/Crux/blob/d8fd6f4f9c3731d061665c90373072f981e6b9ce/artifacts/benchmark/hpa-319/september/colab-final/dagshub-runs.jpg>) · [DagsHub comparison capture](<https://github.com/cwchanap/Crux/blob/d8fd6f4f9c3731d061665c90373072f981e6b9ce/artifacts/benchmark/hpa-319/september/colab-final/dagshub-summary.jpg>)
