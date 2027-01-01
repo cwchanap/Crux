@@ -179,13 +179,16 @@ def _assert_compare_command(workdir: Path) -> None:
     )
 
 
-def test_probe_workflow_runs_the_graph_job_on_drafts_and_the_model_job_manually() -> None:
+def test_probe_workflow_skips_draft_pr_graph_jobs_and_runs_the_model_job_manually() -> None:
     content = WORKFLOW.read_text(encoding="utf-8")
     assert "on:\n  pull_request:" in content
     assert "\n  workflow_dispatch:\n" in content
     graph = _job_text(content, "graph")
     model = _job_text(content, "model")
 
+    draft_guard = "if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}"
+    assert draft_guard in graph
+    assert "ready_for_review" in content.split("\n  workflow_dispatch:", maxsplit=1)[0]
     assert "tests/runtime/test_oaf_tf215_builder.py" in graph
     assert "tests/benchmark/test_oaf_tf215_compare.py" in graph
     assert "tests/benchmark/test_oaf_tf215_workflow.py" in graph
