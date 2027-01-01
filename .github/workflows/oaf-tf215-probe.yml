@@ -1,7 +1,7 @@
 name: OaF TF2.15 probe
 
 # Path-filtered, checkpoint-free graph job for the Python 3.11 / TensorFlow 2.15
-# experiment. Unlike the root CI it intentionally runs for draft pull requests.
+# experiment. Like the root CI, it skips draft pull requests.
 # The separate `model` job is manual-only (`workflow_dispatch`); it downloads the
 # public checkpoint and never runs for a pull request.
 
@@ -33,6 +33,7 @@ concurrency:
 
 jobs:
   graph:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
     name: Python 3.11 / TF 2.15 graph check
     runs-on: ubuntu-24.04
 
